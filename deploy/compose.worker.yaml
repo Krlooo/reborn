@@ -9,7 +9,7 @@
 
 services:
   worker:
-    image: reborndocker/reborn-worker:${REBORN_TAG:-edge}
+    image: nosoymaniac/reborn-worker:${REBORN_TAG:-latest}
     container_name: reborn-worker
     restart: unless-stopped
     volumes:

@@ -60,7 +60,18 @@ docker compose run --rm worker coordinator join https://COORDINADOR --name nombr
 
 Te explica qué implica colaborar, te pide que lo aceptes y luego el token de
 alta, que no se muestra al pegarlo. El token del worker se guarda en el
-volumen de Docker (`/data/coordinator.token`). Opcionalmente, elige el apodo
+volumen de Docker (`/data/coordinator.token`).
+
+Al terminar verás este mensaje. **Es normal y no tienes que hacer nada**:
+
+> Sin llavero: credencial guardada en /data/coordinator.token. Arranca el
+> worker con REBORN_COORDINATOR_TOKEN_FILE=/data/coordinator.token
+
+El «llavero» es el almacén de contraseñas de un ordenador con escritorio, que
+dentro de Docker no existe. La variable que pide ya viene puesta en
+`compose.yaml`.
+
+Opcionalmente, elige el apodo
 con el que apareces:
 
 ```sh
@@ -161,8 +172,22 @@ Límites, descansos y horarios se configuran igual que en la CLI, con
 `docker compose run --rm worker …` delante del comando; consulta la
 [guía de la CLI](cli-guide.md#6-límites-descansos-y-horarios).
 
-Por defecto se usa la etiqueta `edge`. Para fijar una versión, crea junto a
-`compose.yaml` un archivo `.env` con `REBORN_TAG=0.1.22` (o `latest`).
+Por defecto se usa la etiqueta `latest`, la última versión publicada. Para
+fijar una, crea junto a `compose.yaml` un archivo `.env` con
+`REBORN_TAG=X.Y.Z` (el número de la versión que quieras).
+
+## Si lo instalaste antes del 27 de diciembre
+
+La imagen ha cambiado de sitio: `reborndocker/reborn-worker` ya no es nuestra y
+no se debe usar. En la carpeta donde está tu `compose.yaml`:
+
+```sh
+sed -i.bak 's#reborndocker/#nosoymaniac/#; s#:-edge}#:-latest}#' compose.yaml
+docker compose pull && docker compose up -d
+```
+
+Tu configuración y tu alta se conservan. Si tienes un `.env` con
+`REBORN_TAG=edge`, cambia `edge` por `latest`.
 
 ## Problemas frecuentes
 
