@@ -27,6 +27,7 @@ struct MockState {
     upload_fail: AtomicBool,
     ip_locked: AtomicBool,
     end_pl_failures: AtomicU64,
+    answer_delay_ms: AtomicU64,
     cp_fail: AtomicBool,
 }
 
@@ -99,6 +100,8 @@ async fn upload(State(s): State<Arc<MockState>>, body: Body) -> Response {
     if s.upload_fail.load(Ordering::Relaxed) {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
+    let delay = s.answer_delay_ms.load(Ordering::Relaxed);
+    tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
     let n = s.uploads.fetch_add(1, Ordering::Relaxed) + 1;
     let id = format!("f{n}");
     s.names
@@ -261,6 +264,7 @@ impl OneFichierMock {
             upload_fail: AtomicBool::default(),
             ip_locked: AtomicBool::default(),
             end_pl_failures: AtomicU64::default(),
+            answer_delay_ms: AtomicU64::default(),
             cp_fail: AtomicBool::default(),
         });
         let app = Router::new()
@@ -331,6 +335,12 @@ impl OneFichierMock {
     /// Answers the next `n` requests to end.pl with a server error.
     pub fn fail_end_pl(&self, n: u64) {
         self.state.end_pl_failures.store(n, Ordering::Relaxed);
+    }
+
+    /// Takes `delay` to answer an upload it has whole.
+    pub fn answer_after(&self, delay: std::time::Duration) {
+        let ms = delay.as_millis() as u64;
+        self.state.answer_delay_ms.store(ms, Ordering::Relaxed);
     }
 
     pub fn fail_copy(&self, fail: bool) {

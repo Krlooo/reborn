@@ -1209,6 +1209,7 @@ fn copy_runner(ctx: &WorkerContext, client: &Arc<CoordinatorClient>) -> Option<C
         },
         onefichier,
         renew_every: Duration::from_secs(60),
+        second: Duration::from_secs(1),
     })
 }
 

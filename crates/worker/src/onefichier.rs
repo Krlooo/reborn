@@ -23,6 +23,8 @@ const GATE: Duration = Duration::from_millis(600);
 const UPLOAD_LIMIT: Duration = Duration::from_secs(4 * 3600);
 /// An upload that has not moved for this long is dead.
 const STALL: Duration = Duration::from_secs(180);
+/// Once it has everything, 1Fichier may take this long to store it.
+const ANSWER: Duration = Duration::from_secs(30 * 60);
 /// Longest pause, however many came before.
 const MAX_PAUSE: Duration = Duration::from_secs(6 * 3600);
 
@@ -258,7 +260,9 @@ impl OneFichier {
             }
         });
         let want = sha256.map(str::to_ascii_lowercase);
+        let sent_all = Arc::clone(&moved);
         let last = stream::once(async move {
+            *sent_all.lock().unwrap() = Instant::now() + ANSWER;
             let got = HEXLOWER.encode(&hash.lock().unwrap().clone().finalize());
             match want {
                 // Without its last line 1Fichier discards the upload.
@@ -360,14 +364,15 @@ fn stored(link: Link, size: u64) -> Result<Uploaded, UploadError> {
     })
 }
 
-/// Ends when `moved` has not changed for `limit`.
+/// Ends `limit` after `moved`, which may be in the future.
 async fn stalled(moved: &Mutex<Instant>, limit: Duration) {
     loop {
-        let idle = moved.lock().unwrap().elapsed();
-        if idle >= limit {
+        let end = *moved.lock().unwrap() + limit;
+        let left = end.saturating_duration_since(Instant::now());
+        if left.is_zero() {
             return;
         }
-        tokio::time::sleep(limit - idle).await;
+        tokio::time::sleep(left).await;
     }
 }
 

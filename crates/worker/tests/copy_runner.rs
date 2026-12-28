@@ -51,6 +51,7 @@ async fn env(usenet: MockNntpConfig) -> Env {
         .unwrap()
         .with_base(&onefichier.api_base()),
         renew_every: Duration::from_millis(100),
+        second: Duration::from_millis(50),
     };
     Env {
         coordinator,
@@ -275,6 +276,53 @@ async fn an_outage_spends_one_attempt_and_pauses() {
     assert!(e.runner.onefichier.paused());
 }
 
+/// What a silent account has is unknown, so it is asked again. One that is
+/// gone for good spends an attempt: released, the task would come back forever.
+#[tokio::test]
+async fn a_fallback_that_does_not_answer_is_asked_again_but_not_forever() {
+    let (back, gone) = tokio::join!(silent_fallback(true), silent_fallback(false));
+    let fails = back.coordinator.copy_fails();
+    assert_eq!(back.onefichier.uploads(), 1, "{fails:?}");
+    let fails = gone.coordinator.copy_fails();
+    assert!(!fails[0].2, "{fails:?}");
+}
+
+/// Runs a copy with an article only the fallback has, which is down and
+/// comes back or not.
+async fn silent_fallback(comes_back: bool) -> Env {
+    let mut e = env(MockNntpConfig::default()).await;
+    e.runner.second = Duration::from_millis(500);
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = closed.local_addr().unwrap();
+    drop(closed);
+    e.runner.fallbacks = vec![
+        NntpConfig::new("127.0.0.1", addr.port(), false)
+            .with_credentials("user", Secret::new("pass")),
+    ];
+    let data = synthetic::bytes(11, 0, 50_000);
+    let file = e.post("film.mkv", &data);
+    let id = "film.mkv-2@mock.example";
+    let article = e.nntp.state.articles.lock().unwrap().remove(id).unwrap();
+    e.queue(vec![file], "film.mkv", &data);
+    let fallback = async {
+        if !comes_back {
+            return None;
+        }
+        // Not before the first try has failed: Windows takes 2 s to refuse.
+        tokio::time::sleep(Duration::from_millis(2200)).await;
+        let nntp = MockNntp::start_on(&addr.to_string(), MockNntpConfig::default()).await;
+        let mut articles = nntp.state.articles.lock().unwrap();
+        articles.insert(id.into(), article);
+        drop(articles);
+        Some(nntp)
+    };
+
+    let (ran, _fallback) = tokio::join!(e.run(), fallback);
+
+    assert!(ran.unwrap());
+    e
+}
+
 #[tokio::test]
 async fn a_lost_lease_drops_the_upload() {
     let e = env(MockNntpConfig {
@@ -336,16 +384,11 @@ async fn a_restarting_coordinator_and_end_pl_do_not_waste_the_upload() {
     let file = e.post("film.mkv", &data);
     e.queue(vec![file], "film.mkv", &data);
     e.onefichier.fail_end_pl(1);
-    let restart = async {
-        e.coordinator.restart_behind_proxy(2);
-        e.until(|onefichier| onefichier.uploads() == 1).await;
-        // Again, now for the last renewals and the report.
-        e.coordinator.restart_behind_proxy(8);
-    };
+    // The NZB, some renewals and, apart, the report.
+    e.coordinator.restart_behind_proxy(4);
+    e.coordinator.fail_copy_reports(2);
 
-    let (ran, ()) = tokio::join!(e.run(), restart);
-
-    assert!(ran.unwrap());
+    assert!(e.run().await.unwrap());
     assert_eq!(e.onefichier.uploads(), 1, "the file was uploaded again");
     assert_eq!(e.coordinator.copy_reports().len(), 1);
     assert!(e.coordinator.copy_fails().is_empty());

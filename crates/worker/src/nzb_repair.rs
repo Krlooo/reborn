@@ -13,9 +13,13 @@ use reborn_providers::{ByteSource, LocalFileSource, OpenedStream, SourceError, V
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 use tempfile::TempDir;
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
+
+/// Seconds before each time a fallback account is asked for articles.
+const FALLBACK_TRIES: [u32; 3] = [0, 1, 5];
 
 const MAX_STAGED_DATA_BYTES: u64 = 128 * 1024 * 1024 * 1024;
 const MAX_STAGED_PARITY_BYTES: u64 = 8 * 1024 * 1024 * 1024;
@@ -107,29 +111,46 @@ impl NzbRepair {
     /// Opens a file for a reader that cannot wait half way through, like an
     /// open upload: every article is looked up first (`STAT`), and a file
     /// that misses some on all the accounts is rebuilt before this returns
-    /// (the last value: whether it was).
+    /// (the last value: whether it was). A fallback that does not answer may
+    /// have them, so it is asked again, but not forever: it may never answer.
     pub(crate) async fn open_complete(
         &self,
         index: usize,
         fetch: NzbFetch,
+        second: Duration,
     ) -> Result<(Arc<dyn ByteSource>, u64, bool), SourceError> {
         let file = self.files.get(index).ok_or(SourceError::Changed)?;
         let mut missing: Vec<String> = file.segments.iter().map(|s| s.message_id.clone()).collect();
-        for (i, account) in std::iter::once(&self.config)
-            .chain(&self.fallbacks)
-            .enumerate()
-        {
-            let found = match availability::stat_all(account, &missing, fetch.connections).await {
-                Ok(found) => found,
-                // Not a word about the file: like any other failure to connect.
-                Err(e @ (NntpError::Tls(_) | NntpError::InsecurePlaintext)) if i == 0 => {
-                    return Err(SourceError::Network(e.to_string()));
-                }
-                Err(e) if i == 0 => return Err(map_nntp_error(e)),
-                Err(_) => continue,
+        let accounts = std::iter::once(&self.config).chain(&self.fallbacks);
+        for (i, account) in accounts.enumerate() {
+            // Other accounts may allow fewer connections than the main one.
+            let connections = if i == 0 {
+                fetch.connections
+            } else {
+                fetch.connections.min(4)
             };
-            let mut found = found.into_iter();
-            missing.retain(|_| found.next() != Some(true));
+            for wait in FALLBACK_TRIES {
+                tokio::time::sleep(second * wait).await;
+                let e = match availability::stat_all(account, &missing, connections).await {
+                    Ok(found) => {
+                        let mut found = found.into_iter();
+                        missing.retain(|_| found.next() != Some(true));
+                        break;
+                    }
+                    // Not a word about the file: like any other failure to connect.
+                    Err(e @ (NntpError::Tls(_) | NntpError::InsecurePlaintext)) => {
+                        SourceError::Network(e.to_string())
+                    }
+                    Err(e) => map_nntp_error(e),
+                };
+                if i == 0 {
+                    return Err(e);
+                }
+                tracing::warn!(host = %account.host, error = %e, "fallback account not checked");
+                if !e.is_transient() {
+                    break;
+                }
+            }
         }
         if missing.is_empty() {
             let (config, fallbacks) = (self.config.clone(), self.fallbacks.clone());

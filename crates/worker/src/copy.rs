@@ -40,13 +40,19 @@ pub struct CopyRunner {
     pub fetch: NzbFetch,
     pub onefichier: OneFichier,
     pub renew_every: Duration,
+    /// How long a second of the waits between tries lasts (tests shorten it).
+    pub second: Duration,
 }
 
-/// The task is not ours any more. Any other answer is worth another try,
-/// also a 404: a proxy gives it while the coordinator restarts.
+/// Seconds before each try of a request the task cannot go on without.
+const TRIES: [u32; 5] = [0, 1, 5, 15, 60];
+
+/// The task is not ours any more, or this worker is not accepted. Any other
+/// HTTP answer is worth another try, also a 404: a proxy gives it while the
+/// coordinator restarts.
 fn lost(e: &CoordError) -> bool {
     match e {
-        CoordError::Http(m) => m == "HTTP 409",
+        CoordError::Http(m) => m == "HTTP 409" || m == "lease_lost",
         _ => true,
     }
 }
@@ -78,10 +84,14 @@ impl CopyRunner {
         };
         let release = !matches!(e, UploadError::Task(_));
         let message = reborn_core::redact(e.message());
-        let _ = self
+        tracing::warn!(task = a.task_id, release, error = %message, "copy failed");
+        let told = self
             .client
             .copy_fail(a.task_id, &a.lease_token, &message, release)
             .await;
+        if let Err(e) = told {
+            tracing::warn!(task = a.task_id, error = %e, "the coordinator does not know");
+        }
         match e {
             UploadError::Task(_) => Ok(true),
             UploadError::Worker(_) => Err(WorkerError::Other(message)),
@@ -100,12 +110,27 @@ impl CopyRunner {
         }
     }
 
+    /// The task's NZB. It may be gone for good, so in the end it spends an
+    /// attempt, but slowly: an outage must not go through the whole queue.
+    async fn nzb(&self, a: &CopyAssignment) -> Result<Vec<u8>, UploadError> {
+        let mut last = String::new();
+        for wait in TRIES {
+            tokio::time::sleep(self.second * wait).await;
+            match self.client.copy_nzb(a.task_id, &a.lease_token).await {
+                Ok(xml) => return Ok(xml),
+                Err(e) => {
+                    last = e.to_string();
+                    if lost(&e) {
+                        break;
+                    }
+                }
+            }
+        }
+        Err(UploadError::Task(format!("no nzb: {last}")))
+    }
+
     async fn run_assignment(&self, a: &CopyAssignment) -> Result<(), UploadError> {
-        let xml = match self.client.copy_nzb(a.task_id, &a.lease_token).await {
-            Ok(xml) => xml,
-            // It may be gone for good: this cannot be repeated forever.
-            Err(e) => return Err(UploadError::Task(format!("no nzb: {e}"))),
-        };
+        let xml = self.nzb(a).await?;
         let nzb = Nzb::parse(&xml).map_err(|e| UploadError::Task(format!("bad nzb: {e}")))?;
         let repair = NzbRepair::new(self.nntp.clone(), self.fallbacks.clone(), nzb.files);
         let index = repair
@@ -113,7 +138,9 @@ impl CopyRunner {
             .iter()
             .position(|f| published_file_name(&f.subject) == a.publish_name)
             .ok_or_else(|| UploadError::Task("the file is not in the nzb".into()))?;
-        let (source, size, repaired) = repair.open_complete(index, self.fetch.clone()).await?;
+        let (source, size, repaired) = repair
+            .open_complete(index, self.fetch.clone(), self.second)
+            .await?;
         if size != a.size {
             return Err(UploadError::Task(format!("size {size}, not {}", a.size)));
         }
@@ -132,12 +159,12 @@ impl CopyRunner {
         });
         // The coordinator takes the same report twice: a finished upload is
         // not repeated because it was away for a moment.
-        for wait in [0, 1, 5, 15, 60] {
-            tokio::time::sleep(Duration::from_secs(wait)).await;
+        for wait in TRIES {
+            tokio::time::sleep(self.second * wait).await;
             match self.client.copy_report(a.task_id, &report).await {
                 Ok(()) => return Ok(()),
                 Err(e) if lost(&e) => return Err(UploadError::Task(e.to_string())),
-                Err(_) => {}
+                Err(e) => tracing::warn!(task = a.task_id, error = %e, "copy not reported"),
             }
         }
         Err(UploadError::Task("the link could not be reported".into()))

@@ -66,6 +66,15 @@ async fn uploads_as_a_guest() {
     assert_eq!(mock.blob("f1").as_deref(), Some(DATA));
 }
 
+/// 1Fichier may take longer to store a big file than a dead upload lasts.
+#[tokio::test]
+async fn a_late_answer_does_not_waste_a_whole_upload() {
+    let mock = OneFichierMock::start().await;
+    mock.answer_after(Duration::from_millis(2500));
+    upload(&mock, Then::Finish).await.unwrap();
+    assert_eq!(mock.uploads(), 1);
+}
+
 /// Releasing the task instead would upload the same file over and over.
 #[tokio::test]
 async fn an_upload_cut_half_way_spends_an_attempt() {

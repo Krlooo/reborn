@@ -60,6 +60,7 @@ struct Inner {
     copy_claims: u32,
     /// Requests about a copy task still to answer with 404.
     proxy_404: u32,
+    report_failures: u32,
 }
 
 /// One copy task handed out by the mock.
@@ -778,10 +779,15 @@ impl CoordinatorMock {
         task.expect("copy task").lease_token = Some("lse_other".into());
     }
 
-    /// Answers the next `n` renewals or reports of a copy with 404, as a
-    /// reverse proxy does while the coordinator restarts.
+    /// Answers the next `n` NZB downloads, renewals or reports of a copy with
+    /// 404, as a reverse proxy does while the coordinator restarts.
     pub fn restart_behind_proxy(&self, n: u32) {
         self.state.lock().unwrap().proxy_404 = n;
+    }
+
+    /// Answers the next `n` reports of a copy with a server error.
+    pub fn fail_copy_reports(&self, n: u32) {
+        self.state.lock().unwrap().report_failures = n;
     }
 }
 
@@ -822,8 +828,12 @@ async fn copy_nzb(
     headers: HeaderMap,
     Path(task_id): Path<i64>,
 ) -> Response {
-    let s = st.lock().unwrap();
+    let mut s = st.lock().unwrap();
     if !s.copy_enabled {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    if s.proxy_404 > 0 {
+        s.proxy_404 -= 1;
         return StatusCode::NOT_FOUND.into_response();
     }
     let Some(t) = s.copy_tasks.iter().find(|t| t.task_id == task_id) else {
@@ -863,6 +873,10 @@ async fn copy_report(
         s.proxy_404 -= 1;
         return StatusCode::NOT_FOUND.into_response();
     }
+    if s.report_failures > 0 {
+        s.report_failures -= 1;
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
     let tok = body["lease_token"].as_str().unwrap_or("");
     match s.copy_tasks.iter().find(|t| t.task_id == task_id) {
         Some(t) if t.lease_token.as_deref() == Some(tok) => {
@@ -886,12 +900,12 @@ async fn copy_fail(
     if worker_of(&s, &headers).is_none() {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    let tok = body["lease_token"].as_str();
+    let tok = body["lease_token"].as_str().unwrap_or("");
     let release = body["release"].as_bool().unwrap_or(false);
     let Some(task) = s
         .copy_tasks
         .iter_mut()
-        .find(|t| t.task_id == task_id && t.lease_token.as_deref() == tok)
+        .find(|t| t.task_id == task_id && t.lease_token.as_deref() == Some(tok))
     else {
         return StatusCode::CONFLICT.into_response();
     };
