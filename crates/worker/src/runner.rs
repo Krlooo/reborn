@@ -112,6 +112,8 @@ pub struct Overrides {
     /// Telegram account double (tests).
     pub telegram: Option<TelegramDouble>,
     pub ip_check_url: Option<String>,
+    /// 1Fichier API base (tests point it at the local mock).
+    pub onefichier_api_base: Option<String>,
     pub policy: NetPolicy,
     pub retry_base: Duration,
     pub schedule_tick: Duration,
@@ -123,6 +125,7 @@ impl Default for Overrides {
             alldebrid_base_url: None,
             telegram: None,
             ip_check_url: None,
+            onefichier_api_base: None,
             policy: NetPolicy::STRICT,
             retry_base: Duration::from_secs(15),
             schedule_tick: Duration::from_secs(15),

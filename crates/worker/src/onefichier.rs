@@ -6,6 +6,7 @@ use futures::StreamExt;
 use reborn_core::ids::random_token;
 use reborn_providers::ByteSource;
 use reborn_providers::net_guard::{NetPolicy, guarded_client, guarded_upload_client};
+use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -141,18 +142,21 @@ impl OneFichier {
         );
         let tail = format!("\r\n--{boundary}--\r\n");
         let total = head.len() as u64 + size + tail.len() as u64;
-        let opened = source
-            .open(0)
-            .await
-            .map_err(|e| UploadError::Permanent(format!("copy source: {e}")))?;
+        let opened = source.open(0).await.map_err(classify_source)?;
+        // A source failure inside the stream is hidden by reqwest: keep it.
+        let source_fail: Arc<Mutex<Option<(bool, String)>>> = Arc::new(Mutex::new(None));
+        let sf = Arc::clone(&source_fail);
         let head_bytes = Bytes::from(head);
         let tail_bytes = Bytes::from(tail);
         let stream = futures::stream::once(async move { Ok::<_, std::io::Error>(head_bytes) })
-            .chain(
-                opened
-                    .stream
-                    .map(|r| r.map_err(|e| std::io::Error::other(e.to_string()))),
-            )
+            .chain(opened.stream.map(move |r| match r {
+                Ok(b) => Ok(b),
+                Err(e) => {
+                    let permanent = !e.is_transient() && !e.is_account_problem();
+                    *sf.lock().unwrap() = Some((permanent, e.to_string()));
+                    Err(std::io::Error::other(e.to_string()))
+                }
+            }))
             .chain(futures::stream::once(async move { Ok(tail_bytes) }));
         self.gate().await;
         let r = self
@@ -166,7 +170,12 @@ impl OneFichier {
             .body(reqwest::Body::wrap_stream(stream))
             .send()
             .await
-            .map_err(|e| UploadError::Worker(e.without_url().to_string()))?;
+            .map_err(|e| {
+                if let Some((true, msg)) = source_fail.lock().unwrap().as_ref() {
+                    return UploadError::Permanent(format!("copy source: {msg}"));
+                }
+                UploadError::Worker(e.without_url().to_string())
+            })?;
         let status = r.status();
         if status.as_u16() == 429 || status.as_u16() == 403 {
             return Err(UploadError::Worker("1fichier: ip locked".into()));
@@ -227,5 +236,13 @@ impl OneFichier {
             size: got,
             whirlpool,
         })
+    }
+}
+
+fn classify_source(e: reborn_providers::SourceError) -> UploadError {
+    if e.is_transient() || e.is_account_problem() {
+        UploadError::Worker(format!("copy source: {e}"))
+    } else {
+        UploadError::Permanent(format!("copy source: {e}"))
     }
 }

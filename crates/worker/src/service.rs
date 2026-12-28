@@ -1029,6 +1029,7 @@ impl LocalService {
             destination,
             joined,
             copy: ctx.config.coordinator.copy_to_1fichier,
+            no_upload_account: ctx.config.active_profile().is_none(),
         })
     }
 
@@ -1481,11 +1482,15 @@ struct Readiness {
     joined: bool,
     /// The worker opted in to copying Usenet files to 1Fichier.
     copy: bool,
+    /// No Usenet upload account: the copy loop is the only worker mode.
+    no_upload_account: bool,
 }
 
 impl Readiness {
     fn complete(&self) -> bool {
-        self.joined && ((self.source && self.destination) || (self.copy && self.source_usenet))
+        self.joined
+            && ((self.source && self.destination)
+                || (self.copy && self.source_usenet && self.no_upload_account))
     }
 }
 

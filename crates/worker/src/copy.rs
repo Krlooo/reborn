@@ -47,7 +47,10 @@ pub struct CopyRunner {
 
 impl CopyRunner {
     /// Claims one task and runs it to the end. `Ok(false)` when there is none.
-    pub async fn run_once(&self) -> Result<bool, String> {
+    pub async fn run_once(
+        &self,
+        stop: &tokio_util::sync::CancellationToken,
+    ) -> Result<bool, String> {
         let claim = self.client.copy_claim().await.map_err(|e| e.to_string())?;
         let Some(a) = claim.assignment else {
             return Ok(false);
@@ -68,7 +71,18 @@ impl CopyRunner {
                 }
             })
         };
-        let out = self.run_assignment(&a).await;
+        let renewer = renewer;
+        let out = tokio::select! {
+            out = self.run_assignment(&a) => out,
+            _ = stop.cancelled() => {
+                renewer.abort();
+                let _ = self
+                    .client
+                    .copy_fail(a.task_id, &a.lease_token, "worker stopped", true)
+                    .await;
+                return Ok(true);
+            }
+        };
         renewer.abort();
         match out {
             Ok(()) => Ok(true),
@@ -77,7 +91,8 @@ impl CopyRunner {
                     .client
                     .copy_fail(a.task_id, &a.lease_token, &m, true)
                     .await;
-                Ok(true)
+                // Released: the caller waits before claiming again.
+                Err(m)
             }
             Err(Fail::Permanent(m)) => {
                 let _ = self

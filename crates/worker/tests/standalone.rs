@@ -87,6 +87,7 @@ async fn env_with_secrets(
         alldebrid_base_url: Some(ad.base_url()),
         telegram: None,
         ip_check_url: None,
+        onefichier_api_base: None,
         policy: NetPolicy::LOCAL_TESTING,
         retry_base: Duration::from_millis(10),
         schedule_tick: Duration::from_millis(50),

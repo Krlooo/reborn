@@ -1200,6 +1200,23 @@ async fn run_inner(
 ) -> Result<LoopExit, WorkerError> {
     let to_err = |e: CoordError| WorkerError::Other(e.to_string());
     let can_upload = ctx.config.active_profile().is_some();
+    let copy_runner = if ctx.config.coordinator.copy_to_1fichier {
+        ctx.source_profile().ok().and_then(|profile| {
+            let nntp = ctx.nntp_config(profile).ok()?;
+            let mut onefichier = crate::onefichier::OneFichier::new(ctx.overrides.policy).ok()?;
+            if let Some(base) = &ctx.overrides.onefichier_api_base {
+                onefichier = onefichier.with_base(base);
+            }
+            Some(crate::copy::CopyRunner {
+                client: Arc::clone(&client),
+                nntp,
+                fallbacks: Vec::new(),
+                onefichier,
+            })
+        })
+    } else {
+        None
+    };
     let mut prev_tail = None;
     let mut jobs_run = 0u64;
     loop {
@@ -1259,6 +1276,30 @@ async fn run_inner(
             continue;
         }
         if !can_upload {
+            // Opt-in copy to 1Fichier: one task while the queue would idle.
+            if let Some(runner) = &copy_runner
+                && !stop.is_cancelled()
+                && !updates.is_ready()
+            {
+                let avail = ctx.availability().await;
+                if avail.is_available()
+                    && let Ok(permit) = Arc::clone(&ctx.job_slots).acquire_owned().await
+                {
+                    let transfer = ctx.replica.begin_transfer().await;
+                    let out = runner.run_once(&stop).await;
+                    drop(transfer);
+                    drop(permit);
+                    match out {
+                        Ok(true) => continue,
+                        Ok(false) => {}
+                        Err(_) => {
+                            // Released (IP lock, NNTP down): wait before asking again.
+                            idle_sleep(Duration::from_secs(60), &stop, &updates).await;
+                            continue;
+                        }
+                    }
+                }
+            }
             // Keep the replica loop available without leasing any upload jobs.
             let _ = client
                 .status(
