@@ -9,7 +9,7 @@
 //! Endpoints it does not model answer the way an older coordinator does
 //! (`404` for duplicate checks and the community overview, no replica work).
 
-use axum::extract::{DefaultBodyLimit, State};
+use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -51,6 +51,24 @@ struct Inner {
     failing_duplicate_checks: u32,
     /// `(supports_nzb_source, supports_hoster_source)` of every claim.
     claims: Vec<(bool, bool)>,
+    /// Copy tasks (Usenet -> 1Fichier); 404 until `enable_copy`.
+    copy_enabled: bool,
+    copy_tasks: Vec<CopyTask>,
+    copy_reports: Vec<(i64, serde_json::Value)>,
+    copy_fails: Vec<(i64, String, bool)>,
+    copy_renewals: u32,
+}
+
+/// One copy task handed out by the mock.
+pub struct CopyTask {
+    pub task_id: i64,
+    pub catalog_file_id: i64,
+    pub nzb_id: String,
+    pub publish_name: String,
+    pub size: i64,
+    pub sha256: String,
+    pub nzb_xml: String,
+    pub lease_token: Option<String>,
 }
 
 impl Inner {
@@ -120,6 +138,11 @@ impl CoordinatorMock {
                 "/local-publication",
                 post(local_publication).layer(DefaultBodyLimit::max(proto::MAX_NZB_BYTES * 2)),
             )
+            .route("/copy/claim", post(copy_claim))
+            .route("/copy/{task_id}/nzb", get(copy_nzb))
+            .route("/copy/{task_id}/report", post(copy_report))
+            .route("/copy/{task_id}/fail", post(copy_fail))
+            .route("/copy/{task_id}/renew", post(copy_renew))
             .route("/replica/poll", post(replica_poll))
             .route("/replica/report", post(ok_empty))
             .route("/overview", get(overview))
@@ -691,6 +714,191 @@ async fn catalog_preview(
         .into_response(),
         None => StatusCode::GONE.into_response(),
     }
+}
+
+// ───── Copy tasks (Usenet -> 1Fichier) ─────
+
+impl CoordinatorMock {
+    /// Turns on the copy routes (404 until then, like an older coordinator).
+    pub fn enable_copy(&self) {
+        self.state.lock().unwrap().copy_enabled = true;
+    }
+
+    /// Adds a copy task and returns its id.
+    pub fn enqueue_copy(
+        &self,
+        nzb_id: &str,
+        nzb_xml: &str,
+        publish_name: &str,
+        size: i64,
+        sha256: &str,
+    ) -> i64 {
+        let mut s = self.state.lock().unwrap();
+        s.next_id += 1;
+        let task_id = s.next_id as i64;
+        s.copy_tasks.push(CopyTask {
+            task_id,
+            catalog_file_id: task_id,
+            nzb_id: nzb_id.to_string(),
+            publish_name: publish_name.to_string(),
+            size,
+            sha256: sha256.to_string(),
+            nzb_xml: nzb_xml.to_string(),
+            lease_token: None,
+        });
+        task_id
+    }
+
+    /// Reports received: `(task_id, body)`.
+    pub fn copy_reports(&self) -> Vec<(i64, serde_json::Value)> {
+        self.state.lock().unwrap().copy_reports.clone()
+    }
+
+    /// Failures received: `(task_id, error, release)`.
+    pub fn copy_fails(&self) -> Vec<(i64, String, bool)> {
+        self.state.lock().unwrap().copy_fails.clone()
+    }
+
+    pub fn copy_renewals(&self) -> u32 {
+        self.state.lock().unwrap().copy_renewals
+    }
+}
+
+async fn copy_claim(State(st): State<Shared>, headers: HeaderMap) -> Response {
+    let mut s = st.lock().unwrap();
+    if !s.copy_enabled {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    if worker_of(&s, &headers).is_none() {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let Some(i) = s.copy_tasks.iter().position(|t| t.lease_token.is_none()) else {
+        return Json(serde_json::json!({ "assignment": null, "retry_after_secs": 1 }))
+            .into_response();
+    };
+    let token = format!("lse_mock{}", s.copy_tasks[i].task_id);
+    s.copy_tasks[i].lease_token = Some(token.clone());
+    let t = &s.copy_tasks[i];
+    Json(serde_json::json!({
+        "assignment": {
+            "task_id": t.task_id,
+            "catalog_file_id": t.catalog_file_id,
+            "nzb_id": t.nzb_id,
+            "lease_token": token,
+            "lease_expires_at": now() + LEASE_SECS,
+            "publish_name": t.publish_name,
+            "size": t.size,
+            "sha256": t.sha256,
+        },
+        "retry_after_secs": 1,
+    }))
+    .into_response()
+}
+
+async fn copy_nzb(
+    State(st): State<Shared>,
+    headers: HeaderMap,
+    Path(task_id): Path<i64>,
+) -> Response {
+    let s = st.lock().unwrap();
+    if !s.copy_enabled {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let Some(t) = s.copy_tasks.iter().find(|t| t.task_id == task_id) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let tok = headers
+        .get("x-lease-token")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if t.lease_token.as_deref() != Some(tok) {
+        return StatusCode::CONFLICT.into_response();
+    }
+    (
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "application/x-nzb".to_string(),
+        )],
+        t.nzb_xml.clone(),
+    )
+        .into_response()
+}
+
+async fn copy_report(
+    State(st): State<Shared>,
+    headers: HeaderMap,
+    Path(task_id): Path<i64>,
+    Json(body): Json<serde_json::Value>,
+) -> Response {
+    let mut s = st.lock().unwrap();
+    if !s.copy_enabled {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    if worker_of(&s, &headers).is_none() {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let tok = body["lease_token"].as_str().unwrap_or("");
+    match s.copy_tasks.iter().find(|t| t.task_id == task_id) {
+        Some(t) if t.lease_token.as_deref() == Some(tok) => {
+            s.copy_reports.push((task_id, body));
+            StatusCode::NO_CONTENT.into_response()
+        }
+        _ => StatusCode::CONFLICT.into_response(),
+    }
+}
+
+async fn copy_fail(
+    State(st): State<Shared>,
+    headers: HeaderMap,
+    Path(task_id): Path<i64>,
+    Json(body): Json<serde_json::Value>,
+) -> Response {
+    let mut s = st.lock().unwrap();
+    if !s.copy_enabled {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    if worker_of(&s, &headers).is_none() {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let tok = body["lease_token"].as_str().unwrap_or("");
+    if s.copy_tasks
+        .iter()
+        .find(|t| t.task_id == task_id)
+        .is_none_or(|t| t.lease_token.as_deref() != Some(tok))
+    {
+        return StatusCode::CONFLICT.into_response();
+    }
+    s.copy_fails.push((
+        task_id,
+        body["error"].as_str().unwrap_or("").to_string(),
+        body["release"].as_bool().unwrap_or(false),
+    ));
+    StatusCode::NO_CONTENT.into_response()
+}
+
+async fn copy_renew(
+    State(st): State<Shared>,
+    headers: HeaderMap,
+    Path(task_id): Path<i64>,
+    Json(body): Json<serde_json::Value>,
+) -> Response {
+    let mut s = st.lock().unwrap();
+    if !s.copy_enabled {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    if worker_of(&s, &headers).is_none() {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let tok = body["lease_token"].as_str().unwrap_or("");
+    if s.copy_tasks
+        .iter()
+        .find(|t| t.task_id == task_id)
+        .is_none_or(|t| t.lease_token.as_deref() != Some(tok))
+    {
+        return StatusCode::CONFLICT.into_response();
+    }
+    s.copy_renewals += 1;
+    Json(serde_json::json!({ "lease_expires_at": now() + LEASE_SECS })).into_response()
 }
 
 #[cfg(test)]
