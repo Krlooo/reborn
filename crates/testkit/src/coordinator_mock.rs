@@ -57,6 +57,9 @@ struct Inner {
     copy_reports: Vec<(i64, serde_json::Value)>,
     copy_fails: Vec<(i64, String, bool)>,
     copy_renewals: u32,
+    copy_claims: u32,
+    /// Requests about a copy task still to answer with 404.
+    proxy_404: u32,
 }
 
 /// One copy task handed out by the mock.
@@ -762,6 +765,24 @@ impl CoordinatorMock {
     pub fn copy_renewals(&self) -> u32 {
         self.state.lock().unwrap().copy_renewals
     }
+
+    /// Times a worker asked for a copy task.
+    pub fn copy_claims(&self) -> u32 {
+        self.state.lock().unwrap().copy_claims
+    }
+
+    /// Hands the task to someone else: its lease stops being valid.
+    pub fn lose_copy_lease(&self, task_id: i64) {
+        let mut s = self.state.lock().unwrap();
+        let task = s.copy_tasks.iter_mut().find(|t| t.task_id == task_id);
+        task.expect("copy task").lease_token = Some("lse_other".into());
+    }
+
+    /// Answers the next `n` renewals or reports of a copy with 404, as a
+    /// reverse proxy does while the coordinator restarts.
+    pub fn restart_behind_proxy(&self, n: u32) {
+        self.state.lock().unwrap().proxy_404 = n;
+    }
 }
 
 async fn copy_claim(State(st): State<Shared>, headers: HeaderMap) -> Response {
@@ -772,6 +793,7 @@ async fn copy_claim(State(st): State<Shared>, headers: HeaderMap) -> Response {
     if worker_of(&s, &headers).is_none() {
         return StatusCode::UNAUTHORIZED.into_response();
     }
+    s.copy_claims += 1;
     let Some(i) = s.copy_tasks.iter().position(|t| t.lease_token.is_none()) else {
         return Json(serde_json::json!({ "assignment": null, "retry_after_secs": 1 }))
             .into_response();
@@ -837,6 +859,10 @@ async fn copy_report(
     if worker_of(&s, &headers).is_none() {
         return StatusCode::UNAUTHORIZED.into_response();
     }
+    if s.proxy_404 > 0 {
+        s.proxy_404 -= 1;
+        return StatusCode::NOT_FOUND.into_response();
+    }
     let tok = body["lease_token"].as_str().unwrap_or("");
     match s.copy_tasks.iter().find(|t| t.task_id == task_id) {
         Some(t) if t.lease_token.as_deref() == Some(tok) => {
@@ -860,19 +886,21 @@ async fn copy_fail(
     if worker_of(&s, &headers).is_none() {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    let tok = body["lease_token"].as_str().unwrap_or("");
-    if s.copy_tasks
-        .iter()
-        .find(|t| t.task_id == task_id)
-        .is_none_or(|t| t.lease_token.as_deref() != Some(tok))
-    {
+    let tok = body["lease_token"].as_str();
+    let release = body["release"].as_bool().unwrap_or(false);
+    let Some(task) = s
+        .copy_tasks
+        .iter_mut()
+        .find(|t| t.task_id == task_id && t.lease_token.as_deref() == tok)
+    else {
         return StatusCode::CONFLICT.into_response();
+    };
+    if release {
+        // Anyone may take it at once, the same worker included.
+        task.lease_token = None;
     }
-    s.copy_fails.push((
-        task_id,
-        body["error"].as_str().unwrap_or("").to_string(),
-        body["release"].as_bool().unwrap_or(false),
-    ));
+    let error = body["error"].as_str().unwrap_or("").to_string();
+    s.copy_fails.push((task_id, error, release));
     StatusCode::NO_CONTENT.into_response()
 }
 
@@ -896,6 +924,10 @@ async fn copy_renew(
         .is_none_or(|t| t.lease_token.as_deref() != Some(tok))
     {
         return StatusCode::CONFLICT.into_response();
+    }
+    if s.proxy_404 > 0 {
+        s.proxy_404 -= 1;
+        return StatusCode::NOT_FOUND.into_response();
     }
     s.copy_renewals += 1;
     Json(serde_json::json!({ "lease_expires_at": now() + LEASE_SECS })).into_response()

@@ -984,6 +984,7 @@ impl LocalService {
         ctx.status = Arc::clone(&old.status);
         ctx.telegram = Arc::clone(&old.telegram);
         ctx.hoster_ban = Arc::clone(&old.hoster_ban);
+        ctx.onefichier_pace = Arc::clone(&old.onefichier_pace);
         ctx.browser = Arc::clone(&old.browser);
         ctx.scheduler.lock().await.policy = ctx.config.schedule.clone();
         // a new nick is shared with the coordinator on the next contact

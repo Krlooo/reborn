@@ -1,99 +1,78 @@
-//! 1Fichier guest upload against the local mock.
+//! 1Fichier guest upload against the local mock: sources that fail half way.
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use futures::stream;
+use futures::{StreamExt, stream};
 use reborn_providers::net_guard::NetPolicy;
 use reborn_providers::{ByteSource, NameHints, OpenedStream, SourceError, Validators};
 use reborn_testkit::onefichier_mock::OneFichierMock;
-use reborn_worker::onefichier::{OneFichier, UploadError};
+use reborn_transfer::Limits;
+use reborn_worker::onefichier::{OneFichier, Pace, UploadError};
+use std::sync::Arc;
+use std::time::Duration;
 
-/// An in-memory source; `fails` returns `Gone` after the first chunk.
-struct Mem {
-    data: Vec<u8>,
-    fails: bool,
+const DATA: &[u8] = b"0123456789";
+
+/// What a source does after delivering half of [`DATA`].
+#[derive(Clone, Copy)]
+enum Then {
+    Finish,
+    Gone,
+    Drop,
+    Hang,
 }
 
 #[async_trait]
-impl ByteSource for Mem {
+impl ByteSource for Then {
     async fn open(&self, _offset: u64) -> Result<OpenedStream, SourceError> {
-        let mut chunks: Vec<Result<Bytes, SourceError>> = vec![Ok(Bytes::from(self.data.clone()))];
-        if self.fails {
-            chunks.push(Err(SourceError::Gone("no longer there".into())));
-        }
+        let (first, second) = DATA.split_at(5);
+        let first = stream::iter([Ok(Bytes::from_static(first))]);
+        let rest = match self {
+            Then::Finish => stream::iter([Ok(Bytes::from_static(second))]).boxed(),
+            Then::Gone => stream::iter([Err(SourceError::Gone("expired".into()))]).boxed(),
+            Then::Drop => stream::iter([Err(SourceError::Network("reset".into()))]).boxed(),
+            Then::Hang => stream::pending().boxed(),
+        };
         Ok(OpenedStream {
-            stream: Box::pin(stream::iter(chunks)),
+            stream: first.chain(rest).boxed(),
             start_offset: 0,
-            validators: Validators {
-                size: Some(self.data.len() as u64),
-                etag: None,
-                last_modified: None,
-            },
+            validators: Validators::default(),
             range_supported: false,
             name_hints: NameHints::default(),
         })
     }
 }
 
-fn client(mock: &OneFichierMock) -> OneFichier {
-    OneFichier::new(NetPolicy::LOCAL_TESTING)
-        .expect("client")
-        .with_base(&format!("{}/v1", mock.base_url()))
+async fn upload(
+    mock: &OneFichierMock,
+    then: Then,
+) -> Result<reborn_worker::onefichier::Uploaded, UploadError> {
+    let (limits, pace) = (Arc::new(Limits::unlimited()), Arc::new(Pace::default()));
+    OneFichier::new(NetPolicy::LOCAL_TESTING, limits, pace)
+        .unwrap()
+        .with_base(&mock.api_base())
+        .with_stall(Duration::from_millis(1500))
+        .upload_guest(&then, DATA.len() as u64, None, "random.mkv")
+        .await
 }
 
 #[tokio::test]
-async fn uploads_as_guest() {
+async fn uploads_as_a_guest() {
     let mock = OneFichierMock::start().await;
-    let data = b"0123456789".to_vec();
-    let up = client(&mock)
-        .upload_guest(
-            &Mem {
-                data: data.clone(),
-                fails: false,
-            },
-            10,
-            "rand.bin",
-        )
-        .await
-        .expect("upload");
+    let up = upload(&mock, Then::Finish).await.unwrap();
     assert_eq!(up.download, "https://1fichier.com/?f1");
-    assert_eq!(up.remove, "rmf1");
-    assert_eq!(up.size, 10);
-    assert_eq!(mock.uploads(), 1);
-    assert_eq!(mock.blob("f1").as_deref(), Some(data.as_slice()));
+    assert_eq!(up.remove_code, "rmf1");
+    assert_eq!(mock.name("f1").as_deref(), Some("random.mkv"));
+    assert_eq!(mock.blob("f1").as_deref(), Some(DATA));
 }
 
+/// Releasing the task instead would upload the same file over and over.
 #[tokio::test]
-async fn forbidden_is_a_worker_error() {
+async fn an_upload_cut_half_way_spends_an_attempt() {
     let mock = OneFichierMock::start().await;
-    mock.forbid_uploads(true);
-    let err = client(&mock)
-        .upload_guest(
-            &Mem {
-                data: b"0123456789".to_vec(),
-                fails: false,
-            },
-            10,
-            "rand.bin",
-        )
-        .await
-        .expect_err("should fail");
-    assert!(matches!(err, UploadError::Worker(_)), "{err:?}");
-}
-
-#[tokio::test]
-async fn a_gone_source_mid_stream_is_permanent() {
-    let mock = OneFichierMock::start().await;
-    let err = client(&mock)
-        .upload_guest(
-            &Mem {
-                data: b"0123456789".to_vec(),
-                fails: true,
-            },
-            10,
-            "rand.bin",
-        )
-        .await
-        .expect_err("should fail");
-    assert!(matches!(err, UploadError::Permanent(_)), "{err:?}");
+    for then in [Then::Gone, Then::Drop, Then::Hang] {
+        let result = upload(&mock, then).await;
+        assert!(matches!(result, Err(UploadError::Task(_))), "{result:?}");
+    }
+    assert_eq!(mock.uploads(), 0);
 }

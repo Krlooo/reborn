@@ -316,27 +316,19 @@ pub fn guarded_client(
     build_guarded_client(policy, user_agent, tls)
 }
 
-/// Like [`guarded_client`], for long uploads: no read timeout (a POST of a
-/// big file can take hours), HTTP/1.1 only and no redirects.
+/// Like [`guarded_client`], for uploads of up to `longest`: the server only
+/// answers after the whole body. HTTP/1.1 and no redirects.
 pub fn guarded_upload_client(
     policy: NetPolicy,
     user_agent: &str,
-) -> Result<reqwest::Client, reqwest::Error> {
+    longest: std::time::Duration,
+) -> Result<reqwest::Client, ClientBuildError> {
     let tls = reborn_core::tls::client_config(None).expect("TLS config");
-    reborn_core::tls::install_default_provider();
-    reqwest::Client::builder()
-        .user_agent(user_agent)
-        .tls_backend_preconfigured(Arc::unwrap_or_clone(tls))
-        .dns_resolver(ProxyGuardedResolver {
-            policy,
-            allowed_proxy_host: None,
-        })
+    let builder = guarded_builder(policy, user_agent, tls, None)?
         .redirect(reqwest::redirect::Policy::none())
-        .https_only(!policy.allow_http)
-        .no_proxy()
-        .connect_timeout(std::time::Duration::from_secs(20))
-        .http1_only()
-        .build()
+        .read_timeout(longest)
+        .http1_only();
+    Ok(builder.build()?)
 }
 
 /// Like [`guarded_client`], with an optional explicit outbound [`ProxyConfig`].

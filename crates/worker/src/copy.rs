@@ -1,155 +1,145 @@
-//! Copy loop (Usenet -> 1Fichier): claims a copy task, downloads the NZB with
-//! the lease, uploads the file as a guest and reports the staging link.
+//! Copy loop (Usenet -> 1Fichier): claims a copy task, checks that every
+//! article of the file is there (or rebuilds it with PAR2), uploads it as a
+//! guest and reports the link.
 
-use crate::coordinated::CoordinatorClient;
-use crate::nzb_source::NzbByteSource;
+use crate::coordinated::{CoordError, CoordinatorClient};
+use crate::nzb_repair::NzbRepair;
+use crate::nzb_source::NzbFetch;
 use crate::onefichier::{OneFichier, UploadError};
-use reborn_core::ids::random_token;
+use crate::runner::WorkerError;
+use reborn_core::ids::random_name_id;
 use reborn_nntp::NntpConfig;
 use reborn_nzb::{Nzb, published_file_name};
-use serde::{Deserialize, Serialize};
+use reborn_transfer::naming::choose_publish_name;
+use serde::Deserialize;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio_util::sync::CancellationToken;
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct CopyAssignment {
     pub task_id: i64,
-    pub catalog_file_id: i64,
-    pub nzb_id: String,
     pub lease_token: String,
-    pub lease_expires_at: i64,
+    /// The file of the NZB to upload: it can hold several.
     pub publish_name: String,
-    pub size: i64,
+    pub size: u64,
     pub sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct CopyClaimResponse {
     pub assignment: Option<CopyAssignment>,
-    pub retry_after_secs: u64,
-}
-
-/// Why a copy task did not finish.
-enum Fail {
-    /// The worker cannot continue now (IP lock, NNTP down): release the task.
-    Worker(String),
-    /// The task itself cannot be done (bad NZB, size mismatch).
-    Permanent(String),
 }
 
 /// Runs copy tasks against a coordinator.
 pub struct CopyRunner {
     pub client: Arc<CoordinatorClient>,
     pub nntp: NntpConfig,
+    /// Other download accounts, asked for the articles `nntp` lacks.
     pub fallbacks: Vec<NntpConfig>,
+    pub fetch: NzbFetch,
     pub onefichier: OneFichier,
+    pub renew_every: Duration,
+}
+
+/// The task is not ours any more. Any other answer is worth another try,
+/// also a 404: a proxy gives it while the coordinator restarts.
+fn lost(e: &CoordError) -> bool {
+    match e {
+        CoordError::Http(m) => m == "HTTP 409",
+        _ => true,
+    }
 }
 
 impl CopyRunner {
-    /// Claims one task and runs it to the end. `Ok(false)` when there is none.
-    pub async fn run_once(
-        &self,
-        stop: &tokio_util::sync::CancellationToken,
-    ) -> Result<bool, String> {
-        let claim = self.client.copy_claim().await.map_err(|e| e.to_string())?;
+    /// Claims one task and runs it to the end. `Ok(false)` when there is
+    /// none; an error when the caller has to wait before asking again, or
+    /// stop if it is an account problem.
+    pub async fn run_once(&self, stop: &CancellationToken) -> Result<bool, WorkerError> {
+        let claim = match self.client.copy_claim().await {
+            Ok(claim) => claim,
+            // An older coordinator has no copy queue.
+            Err(CoordError::Http(m)) if m == "HTTP 404" => return Ok(false),
+            Err(e) => return Err(WorkerError::Other(e.to_string())),
+        };
         let Some(a) = claim.assignment else {
             return Ok(false);
         };
-        let renewer = {
-            let client = Arc::clone(&self.client);
-            let (id, token) = (a.task_id, a.lease_token.clone());
-            tokio::spawn(async move {
-                loop {
-                    tokio::time::sleep(Duration::from_secs(60)).await;
-                    match client.copy_renew(id, &token).await {
-                        Ok(_) => {}
-                        // The lease is gone: stop renewing. A network error
-                        // is worth another try.
-                        Err(e) if e.to_string().contains("409") => break,
-                        Err(_) => {}
-                    }
-                }
-            })
-        };
-        let renewer = renewer;
         let out = tokio::select! {
             out = self.run_assignment(&a) => out,
-            _ = stop.cancelled() => {
-                renewer.abort();
-                let _ = self
-                    .client
-                    .copy_fail(a.task_id, &a.lease_token, "worker stopped", true)
-                    .await;
-                return Ok(true);
+            // Not ours any more: there is nobody to tell.
+            _ = self.hold_lease(&a) => {
+                return Err(WorkerError::Other("the copy lost its lease".into()));
             }
+            _ = stop.cancelled() => Err(UploadError::Worker("worker stopped".into())),
         };
-        renewer.abort();
-        match out {
-            Ok(()) => Ok(true),
-            Err(Fail::Worker(m)) => {
-                let _ = self
-                    .client
-                    .copy_fail(a.task_id, &a.lease_token, &m, true)
-                    .await;
-                // Released: the caller waits before claiming again.
-                Err(m)
-            }
-            Err(Fail::Permanent(m)) => {
-                let _ = self
-                    .client
-                    .copy_fail(a.task_id, &a.lease_token, &m, false)
-                    .await;
-                Ok(true)
+        let Err(e) = out else {
+            return Ok(true);
+        };
+        let release = !matches!(e, UploadError::Task(_));
+        let message = reborn_core::redact(e.message());
+        let _ = self
+            .client
+            .copy_fail(a.task_id, &a.lease_token, &message, release)
+            .await;
+        match e {
+            UploadError::Task(_) => Ok(true),
+            UploadError::Worker(_) => Err(WorkerError::Other(message)),
+            UploadError::Account(_) => Err(WorkerError::AccountProblem(message)),
+        }
+    }
+
+    /// Renews the lease while the task runs. Ends when it is lost.
+    async fn hold_lease(&self, a: &CopyAssignment) {
+        loop {
+            tokio::time::sleep(self.renew_every).await;
+            let renewed = self.client.copy_renew(a.task_id, &a.lease_token).await;
+            if renewed.is_err_and(|e| lost(&e)) {
+                return;
             }
         }
     }
 
-    async fn run_assignment(&self, a: &CopyAssignment) -> Result<(), Fail> {
-        let xml = self
-            .client
-            .copy_nzb(a.task_id, &a.lease_token)
-            .await
-            .map_err(|e| Fail::Worker(format!("copy nzb: {e}")))?;
-        let nzb = Nzb::parse(&xml).map_err(|e| Fail::Permanent(format!("copy: bad nzb: {e}")))?;
-        let file = nzb
-            .files
-            .into_iter()
-            .find(|f| published_file_name(&f.subject) == a.publish_name)
-            .ok_or_else(|| Fail::Permanent(format!("copy: {} not in the nzb", a.publish_name)))?;
-        let (source, size, _name) =
-            NzbByteSource::inspect_with_fallbacks(self.nntp.clone(), self.fallbacks.clone(), file)
-                .await
-                .map_err(|e| match e {
-                    reborn_providers::SourceError::Gone(_)
-                    | reborn_providers::SourceError::Changed => {
-                        Fail::Permanent(format!("copy: article missing or changed: {e}"))
-                    }
-                    other => Fail::Worker(format!("copy source: {other}")),
-                })?;
-        if size != a.size as u64 {
-            return Err(Fail::Permanent(format!("copy: size {size} != {}", a.size)));
+    async fn run_assignment(&self, a: &CopyAssignment) -> Result<(), UploadError> {
+        let xml = match self.client.copy_nzb(a.task_id, &a.lease_token).await {
+            Ok(xml) => xml,
+            // It may be gone for good: this cannot be repeated forever.
+            Err(e) => return Err(UploadError::Task(format!("no nzb: {e}"))),
+        };
+        let nzb = Nzb::parse(&xml).map_err(|e| UploadError::Task(format!("bad nzb: {e}")))?;
+        let repair = NzbRepair::new(self.nntp.clone(), self.fallbacks.clone(), nzb.files);
+        let index = repair
+            .files()
+            .iter()
+            .position(|f| published_file_name(&f.subject) == a.publish_name)
+            .ok_or_else(|| UploadError::Task("the file is not in the nzb".into()))?;
+        let (source, size, repaired) = repair.open_complete(index, self.fetch.clone()).await?;
+        if size != a.size {
+            return Err(UploadError::Task(format!("size {size}, not {}", a.size)));
         }
+        let name = choose_publish_name(&a.publish_name, &random_name_id(), 0, 1);
         let uploaded = self
             .onefichier
-            .upload_guest(&source, size, &format!("{}.bin", random_token()))
+            .upload_guest(&*source, size, a.sha256.as_deref(), &name)
             .await
-            .map_err(|e| match e {
-                UploadError::Worker(m) => Fail::Worker(m),
-                UploadError::Permanent(m) => Fail::Permanent(m),
-            })?;
-        self.client
-            .copy_report(
-                a.task_id,
-                &serde_json::json!({
-                    "lease_token": a.lease_token,
-                    "staging_url": uploaded.download,
-                    "remove_code": uploaded.remove,
-                    "size": uploaded.size,
-                    "whirlpool": uploaded.whirlpool,
-                }),
-            )
-            .await
-            .map_err(|e| Fail::Worker(format!("copy report: {e}")))?;
-        Ok(())
+            .map_err(|e| if repaired { e.spent() } else { e })?;
+        let report = serde_json::json!({
+            "lease_token": a.lease_token,
+            "staging_url": uploaded.download,
+            "remove_code": uploaded.remove_code,
+            "size": size,
+            "whirlpool": uploaded.whirlpool,
+        });
+        // The coordinator takes the same report twice: a finished upload is
+        // not repeated because it was away for a moment.
+        for wait in [0, 1, 5, 15, 60] {
+            tokio::time::sleep(Duration::from_secs(wait)).await;
+            match self.client.copy_report(a.task_id, &report).await {
+                Ok(()) => return Ok(()),
+                Err(e) if lost(&e) => return Err(UploadError::Task(e.to_string())),
+                Err(_) => {}
+            }
+        }
+        Err(UploadError::Task("the link could not be reported".into()))
     }
 }

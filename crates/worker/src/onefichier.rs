@@ -1,64 +1,159 @@
 //! 1Fichier guest upload for the copy loop: an upload server, a multipart
-//! POST with a Content-Length and the link read from end.pl.
+//! POST with a Content-Length and the link read from end.pl, as documented in
+//! <https://1fichier.com/api.html>.
 
 use bytes::Bytes;
-use futures::StreamExt;
+use data_encoding::HEXLOWER;
+use futures::{StreamExt, stream};
 use reborn_core::ids::random_token;
-use reborn_providers::ByteSource;
 use reborn_providers::net_guard::{NetPolicy, guarded_client, guarded_upload_client};
-use std::sync::Arc;
-use std::sync::Mutex;
+use reborn_providers::{ByteSource, SourceError};
+use reborn_transfer::limiter::Limits;
+use reqwest::header;
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// 1Fichier API v1.
 pub const API: &str = "https://api.1fichier.com/v1";
-/// Minimum time between two requests from one IP.
+/// Time between two requests: the API takes 3 per second from one IP.
 const GATE: Duration = Duration::from_millis(600);
+/// 1Fichier drops an upload that takes longer.
+const UPLOAD_LIMIT: Duration = Duration::from_secs(4 * 3600);
+/// An upload that has not moved for this long is dead.
+const STALL: Duration = Duration::from_secs(180);
+/// Longest pause, however many came before.
+const MAX_PAUSE: Duration = Duration::from_secs(6 * 3600);
 
-/// Why an upload did not end.
+/// Why a copy did not end.
 #[derive(Debug, Clone)]
 pub enum UploadError {
-    /// The worker cannot continue right now (IP lock, 5xx, network).
+    /// This worker cannot copy now (1Fichier or Usenet do not answer), and
+    /// no big transfer was lost: the task is not to blame.
     Worker(String),
-    /// The file cannot be uploaded (bad source, size mismatch).
-    Permanent(String),
+    /// The Usenet account does not work: only the user can fix it.
+    Account(String),
+    /// An attempt of the task is spent: its content is wrong or incomplete,
+    /// or a repair or an upload was cut. Those start from zero, so a task
+    /// that could be cut any number of times would never end.
+    Task(String),
 }
 
 impl UploadError {
     pub fn message(&self) -> &str {
         match self {
-            UploadError::Worker(m) | UploadError::Permanent(m) => m,
+            UploadError::Worker(m) | UploadError::Account(m) | UploadError::Task(m) => m,
+        }
+    }
+
+    pub(crate) fn spent(self) -> Self {
+        UploadError::Task(self.message().to_owned())
+    }
+}
+
+impl From<SourceError> for UploadError {
+    fn from(e: SourceError) -> Self {
+        if e.is_account_problem() {
+            UploadError::Account(e.to_string())
+        } else if e.is_transient() {
+            UploadError::Worker(e.to_string())
+        } else {
+            UploadError::Task(e.to_string())
         }
     }
 }
 
-/// What end.pl returned for the uploaded file.
+/// A file 1Fichier has stored.
 #[derive(Debug, Clone)]
 pub struct Uploaded {
     pub download: String,
-    pub remove: String,
-    pub size: u64,
+    pub remove_code: String,
     pub whirlpool: String,
+}
+
+#[derive(Deserialize)]
+struct UploadServer {
+    url: String,
+    id: String,
+}
+
+#[derive(Deserialize)]
+struct Report {
+    links: Vec<Link>,
+}
+
+#[derive(Deserialize)]
+struct Link {
+    download: String,
+    /// The whole removal link: `https://1fichier.com/remove/<id>/<code>`.
+    remove: String,
+    #[serde(default)]
+    size: serde_json::Value,
+    #[serde(default)]
+    whirlpool: String,
+}
+
+/// When 1Fichier may be asked again. It counts by IP, so the whole worker
+/// shares one, also across reloads.
+#[derive(Default)]
+pub struct Pace(Mutex<Turn>);
+
+#[derive(Default)]
+struct Turn {
+    next: Option<Instant>,
+    paused_until: Option<Instant>,
+    /// Pauses since the last finished upload: each one doubles the next.
+    pauses: u32,
+}
+
+impl Pace {
+    fn paused(&self) -> bool {
+        let until = self.0.lock().unwrap().paused_until;
+        until.is_some_and(|t| t > Instant::now())
+    }
+
+    /// Leaves 1Fichier alone for `minutes`, or more after other pauses.
+    fn pause(&self, minutes: u64) {
+        let mut turn = self.0.lock().unwrap();
+        let pause = Duration::from_secs((minutes * 60) << turn.pauses.min(8)).min(MAX_PAUSE);
+        turn.pauses += 1;
+        turn.paused_until = Some(Instant::now() + pause);
+        tracing::warn!(minutes = pause.as_secs() / 60, "leaving 1Fichier alone");
+    }
+
+    /// Takes the next free turn and returns how long until it.
+    fn wait(&self) -> Duration {
+        let mut turn = self.0.lock().unwrap();
+        let now = Instant::now();
+        let at = turn.next.map_or(now, |next| next.max(now));
+        turn.next = Some(at + GATE);
+        at - now
+    }
 }
 
 pub struct OneFichier {
     api: reqwest::Client,
     upload: reqwest::Client,
     base: String,
-    gate: Mutex<Option<Instant>>,
+    policy: NetPolicy,
+    limits: Arc<Limits>,
+    stall: Duration,
+    pace: Arc<Pace>,
 }
 
 impl OneFichier {
-    pub fn new(policy: NetPolicy) -> Result<Self, String> {
-        let api = guarded_client(policy, reborn_providers::http::USER_AGENT)
-            .map_err(|e| e.to_string())?;
-        let upload = guarded_upload_client(policy, reborn_providers::http::USER_AGENT)
-            .map_err(|e| e.to_string())?;
+    pub fn new(policy: NetPolicy, limits: Arc<Limits>, pace: Arc<Pace>) -> Result<Self, String> {
+        let agent = reborn_providers::http::USER_AGENT;
         Ok(Self {
-            api,
-            upload,
+            api: guarded_client(policy, agent).map_err(|e| e.to_string())?,
+            upload: guarded_upload_client(policy, agent, UPLOAD_LIMIT)
+                .map_err(|e| e.to_string())?,
             base: API.to_string(),
-            gate: Mutex::new(None),
+            policy,
+            limits,
+            stall: STALL,
+            pace,
         })
     }
 
@@ -68,181 +163,267 @@ impl OneFichier {
         self
     }
 
-    /// 600 ms between two requests from the same IP.
-    async fn gate(&self) {
-        loop {
-            let wait = {
-                let mut g = self.gate.lock().unwrap();
-                let now = Instant::now();
-                match *g {
-                    Some(last) if now.duration_since(last) < GATE => {
-                        GATE - now.duration_since(last)
-                    }
-                    _ => {
-                        *g = Some(now);
-                        Duration::ZERO
-                    }
-                }
-            };
-            if wait.is_zero() {
-                return;
-            }
-            tokio::time::sleep(wait).await;
-        }
+    /// Overrides how long an upload may stand still (tests).
+    pub fn with_stall(mut self, stall: Duration) -> Self {
+        self.stall = stall;
+        self
     }
 
-    /// Uploads `source` (exactly `size` bytes) as a guest. `name` is the
-    /// random remote filename.
+    /// Whether 1Fichier is being left alone after refusing or failing.
+    pub fn paused(&self) -> bool {
+        self.pace.paused()
+    }
+
+    /// Sends one request when its turn comes. A refusal starts a pause:
+    /// repeating refused requests is what gets an IP blocked.
+    async fn ask(
+        &self,
+        request: reqwest::RequestBuilder,
+    ) -> Result<(header::HeaderMap, String), UploadError> {
+        if self.paused() {
+            return Err(UploadError::Worker("1fichier: paused".into()));
+        }
+        tokio::time::sleep(self.pace.wait()).await;
+        let network =
+            |e: reqwest::Error| UploadError::Worker(format!("1fichier: {}", e.without_url()));
+        let r = request.send().await.map_err(network)?;
+        let (status, headers) = (r.status(), r.headers().clone());
+        let text = r.text().await.map_err(network)?;
+        if let Some(minutes) = refusal(status.as_u16(), &text) {
+            self.pace.pause(minutes);
+            return Err(UploadError::Worker(format!("1fichier refused: {status}")));
+        }
+        if status.is_server_error() {
+            return Err(UploadError::Worker(format!("1fichier: {status}")));
+        }
+        Ok((headers, text))
+    }
+
+    /// 1Fichier did not do its part. Going on with other tasks would spend
+    /// their attempts too, and failed uploads come before a block.
+    fn failing(&self, e: UploadError) -> UploadError {
+        if !self.paused() {
+            self.pace.pause(5);
+        }
+        e
+    }
+
+    /// Uploads `source` (exactly `size` bytes) as a guest under `name`. With
+    /// `sha256`, content that does not match is never completed.
     pub async fn upload_guest(
         &self,
         source: &dyn ByteSource,
         size: u64,
+        sha256: Option<&str>,
         name: &str,
     ) -> Result<Uploaded, UploadError> {
-        // 1. Upload server.
-        self.gate().await;
-        let r = self
+        let request = self
             .api
             .post(format!("{}/upload/get_upload_server.cgi", self.base))
-            .json(&serde_json::json!({}))
-            .send()
-            .await
-            .map_err(|e| UploadError::Worker(e.without_url().to_string()))?;
-        if r.status().as_u16() == 429 || r.status().as_u16() == 403 {
-            return Err(UploadError::Worker("1fichier: ip locked".into()));
-        }
-        if !r.status().is_success() {
-            return Err(UploadError::Worker(format!(
-                "1fichier get_upload_server: HTTP {}",
-                r.status().as_u16()
-            )));
-        }
-        let v: serde_json::Value = r
-            .json()
-            .await
-            .map_err(|e| UploadError::Worker(e.to_string()))?;
-        let host = v["url"].as_str().unwrap_or("").to_string();
-        let server_id = v["id"].as_str().unwrap_or("").to_string();
-        if host.is_empty() || server_id.is_empty() {
-            return Err(UploadError::Worker(format!(
-                "1fichier get_upload_server: {v}"
-            )));
-        }
-        let host_base = if host.contains("://") {
-            host.clone()
-        } else {
-            format!("https://{host}")
-        };
-        let upload_url = format!("{host_base}/upload.cgi?id={server_id}");
+            .json(&serde_json::json!({}));
+        let (_, text) = self.ask(request).await.map_err(|e| self.failing(e))?;
+        let no_server = || self.failing(UploadError::Worker("1fichier: no upload server".into()));
+        let server: UploadServer = serde_json::from_str(&text).map_err(|_| no_server())?;
+        let url = self
+            .upload_host(&server.url)
+            .and_then(|host| host.join(&format!("/upload.cgi?id={}", server.id)).ok())
+            .ok_or_else(no_server)?;
 
-        // 2. The file as one multipart part with a Content-Length.
+        // The file as the only multipart part. What ends the body early is
+        // kept apart: reqwest only says that sending it failed.
         let boundary = format!("----reborn{}", random_token());
         let head = format!(
             "--{boundary}\r\nContent-Disposition: form-data; name=\"file[]\"; filename=\"{name}\"\r\nContent-Type: application/octet-stream\r\n\r\n"
         );
         let tail = format!("\r\n--{boundary}--\r\n");
-        let total = head.len() as u64 + size + tail.len() as u64;
-        let opened = source.open(0).await.map_err(classify_source)?;
-        // A source failure inside the stream is hidden by reqwest: keep it.
-        let source_fail: Arc<Mutex<Option<(bool, String)>>> = Arc::new(Mutex::new(None));
-        let sf = Arc::clone(&source_fail);
-        let head_bytes = Bytes::from(head);
-        let tail_bytes = Bytes::from(tail);
-        let stream = futures::stream::once(async move { Ok::<_, std::io::Error>(head_bytes) })
-            .chain(opened.stream.map(move |r| match r {
-                Ok(b) => Ok(b),
-                Err(e) => {
-                    let permanent = !e.is_transient() && !e.is_account_problem();
-                    *sf.lock().unwrap() = Some((permanent, e.to_string()));
-                    Err(std::io::Error::other(e.to_string()))
+        let length = head.len() as u64 + size + tail.len() as u64;
+        let moved = Arc::new(Mutex::new(Instant::now()));
+        let hash = Arc::new(Mutex::new(Sha256::new()));
+        let cut: Arc<Mutex<Option<UploadError>>> = Arc::default();
+        let opened = source.open(0).await;
+        let opened = opened.map_err(|e| UploadError::from(e).spent())?;
+        let content = opened.stream.then({
+            let (moved, hash) = (Arc::clone(&moved), Arc::clone(&hash));
+            let limits = Arc::clone(&self.limits);
+            move |chunk| {
+                let (moved, hash, limits) = (moved.clone(), hash.clone(), limits.clone());
+                async move {
+                    let chunk = chunk?;
+                    limits.download.acquire(chunk.len() as u64).await;
+                    limits.upload.acquire(chunk.len() as u64).await;
+                    hash.lock().unwrap().update(&chunk);
+                    *moved.lock().unwrap() = Instant::now();
+                    Ok(chunk)
                 }
-            }))
-            .chain(futures::stream::once(async move { Ok(tail_bytes) }));
-        self.gate().await;
-        let r = self
+            }
+        });
+        let want = sha256.map(str::to_ascii_lowercase);
+        let last = stream::once(async move {
+            let got = HEXLOWER.encode(&hash.lock().unwrap().clone().finalize());
+            match want {
+                // Without its last line 1Fichier discards the upload.
+                Some(want) if want != got => Err(UploadError::Task(
+                    "the content on Usenet is not the catalog's (SHA-256)".into(),
+                )),
+                _ => Ok(Bytes::from(tail)),
+            }
+        });
+        let body = stream::once(async move { Ok(Bytes::from(head)) })
+            .chain(content)
+            .chain(last)
+            .map({
+                let cut = Arc::clone(&cut);
+                move |chunk| {
+                    chunk.map_err(|e: UploadError| {
+                        let reason = std::io::Error::other(e.message().to_owned());
+                        *cut.lock().unwrap() = Some(e);
+                        reason
+                    })
+                }
+            });
+        let request = self
             .upload
-            .post(&upload_url)
+            .post(url.clone())
             .header(
-                reqwest::header::CONTENT_TYPE,
+                header::CONTENT_TYPE,
                 format!("multipart/form-data; boundary={boundary}"),
             )
-            .header(reqwest::header::CONTENT_LENGTH, total)
-            .body(reqwest::Body::wrap_stream(stream))
-            .send()
-            .await
-            .map_err(|e| {
-                if let Some((true, msg)) = source_fail.lock().unwrap().as_ref() {
-                    return UploadError::Permanent(format!("copy source: {msg}"));
-                }
-                UploadError::Worker(e.without_url().to_string())
-            })?;
-        let status = r.status();
-        if status.as_u16() == 429 || status.as_u16() == 403 {
-            return Err(UploadError::Worker("1fichier: ip locked".into()));
-        }
-        if !(status.is_success() || status.as_u16() == 302) {
-            return Err(UploadError::Worker(format!(
-                "1fichier upload.cgi: HTTP {}",
-                status.as_u16()
-            )));
-        }
-        let xid = r
-            .headers()
-            .get(reqwest::header::LOCATION)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|loc| loc.split("xid=").nth(1))
-            .map(|x| x.split('&').next().unwrap_or(x).to_string())
-            .unwrap_or_else(|| server_id.clone());
+            .header(header::CONTENT_LENGTH, length)
+            .timeout(UPLOAD_LIMIT)
+            .body(reqwest::Body::wrap_stream(body));
+        let sent = tokio::select! {
+            sent = self.ask(request) => sent,
+            _ = stalled(&moved, self.stall) => Err(UploadError::Task("the upload stalled".into())),
+        };
+        let headers = match sent {
+            Ok((headers, _)) => headers,
+            Err(e) => {
+                let ours = cut.lock().unwrap().take();
+                return Err(ours.unwrap_or_else(|| self.failing(e)).spent());
+            }
+        };
 
-        // 3. end.pl: the link, the remove code and the whirlpool.
-        self.gate().await;
-        let r = self
-            .api
-            .get(format!("{host_base}/end.pl?xid={xid}"))
-            .header("JSON", "1")
-            .send()
-            .await
-            .map_err(|e| UploadError::Worker(e.without_url().to_string()))?;
-        if !r.status().is_success() {
-            return Err(UploadError::Worker(format!(
-                "1fichier end.pl: HTTP {}",
-                r.status().as_u16()
-            )));
+        // The file is there and only its link is missing: ask again rather
+        // than upload it twice.
+        let end = match headers.get(header::LOCATION).map(|l| l.to_str()) {
+            Some(Ok(location)) => url.join(location),
+            _ => url.join(&format!("/end.pl?xid={}", server.id)),
         }
-        let v: serde_json::Value = r
-            .json()
-            .await
-            .map_err(|e| UploadError::Worker(e.to_string()))?;
-        let link = &v["links"][0];
-        let download = link["download"].as_str().unwrap_or("").to_string();
-        let remove = link["remove"].as_str().unwrap_or("").to_string();
-        let got = link["size"]
-            .as_str()
-            .unwrap_or("0")
-            .parse::<u64>()
-            .unwrap_or(0);
-        let whirlpool = link["whirlpool"].as_str().unwrap_or("").to_string();
-        if download.is_empty() || remove.is_empty() {
-            return Err(UploadError::Worker(format!("1fichier end.pl: {v}")));
+        .map_err(|_| UploadError::Task("1fichier: bad end.pl address".into()))?;
+        for attempt in 1..=5 {
+            let request = self.api.get(end.clone()).header("JSON", "1");
+            if let Ok((_, text)) = self.ask(request).await
+                && let Ok(report) = serde_json::from_str::<Report>(&text)
+                && let Some(link) = report.links.into_iter().next()
+            {
+                self.pace.0.lock().unwrap().pauses = 0;
+                return stored(link, size);
+            }
+            if self.paused() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1500) * attempt).await;
         }
-        if got != size {
-            return Err(UploadError::Permanent(format!(
-                "copy: end.pl size {got} != {size}"
-            )));
+        let no_link = "1fichier: no link for the uploaded file";
+        Err(self.failing(UploadError::Task(no_link.into())))
+    }
+
+    /// Files only go to 1Fichier's own servers (or to the local mock, the
+    /// only one reached without TLS).
+    fn upload_host(&self, host: &str) -> Option<reqwest::Url> {
+        let url = if host.contains("://") {
+            reqwest::Url::parse(host)
+        } else {
+            reqwest::Url::parse(&format!("https://{host}"))
         }
-        Ok(Uploaded {
-            download,
-            remove,
-            size: got,
-            whirlpool,
-        })
+        .ok()?;
+        let ours = url.host_str().is_some_and(|h| h.ends_with(".1fichier.com"));
+        (ours || self.policy.allow_http).then_some(url)
     }
 }
 
-fn classify_source(e: reborn_providers::SourceError) -> UploadError {
-    if e.is_transient() || e.is_account_problem() {
-        UploadError::Worker(format!("copy source: {e}"))
+fn stored(link: Link, size: u64) -> Result<Uploaded, UploadError> {
+    let got = link
+        .size
+        .as_u64()
+        .or_else(|| link.size.as_str()?.parse().ok());
+    if let Some(got) = got.filter(|got| *got != size) {
+        return Err(UploadError::Task(format!(
+            "1fichier stored {got} bytes of {size}"
+        )));
+    }
+    let code = link.remove.trim_end_matches('/').rsplit('/').next();
+    Ok(Uploaded {
+        remove_code: code.unwrap_or_default().to_owned(),
+        download: link.download,
+        whirlpool: link.whirlpool,
+    })
+}
+
+/// Ends when `moved` has not changed for `limit`.
+async fn stalled(moved: &Mutex<Instant>, limit: Duration) {
+    loop {
+        let idle = moved.lock().unwrap().elapsed();
+        if idle >= limit {
+            return;
+        }
+        tokio::time::sleep(limit - idle).await;
+    }
+}
+
+/// Minutes to leave 1Fichier alone after this answer (`None`: it is not a
+/// refusal). Messages and times are those of Nebula's client.
+fn refusal(status: u16, text: &str) -> Option<u64> {
+    let text = text.to_ascii_lowercase();
+    let says = |message: &str| text.contains(message);
+    if says("ip locked") || says("account locked") {
+        Some(40)
+    } else if says("flood") || status == 429 {
+        Some(5)
+    } else if says("only 1 location") || says("#934") || (400..500).contains(&status) {
+        Some(15)
     } else {
-        UploadError::Permanent(format!("copy source: {e}"))
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tells_a_refusal_from_an_answer() {
+        assert_eq!(refusal(200, r#"{"url":"up1.1fichier.com"}"#), None);
+        assert_eq!(refusal(502, "Bad gateway"), None);
+        assert_eq!(refusal(200, r#"{"message":"IP Locked"}"#), Some(40));
+        assert_eq!(refusal(403, ""), Some(15));
+        assert_eq!(refusal(429, ""), Some(5));
+    }
+
+    #[test]
+    fn pauses_grow_up_to_six_hours() {
+        let pace = Pace::default();
+        assert!(!pace.paused());
+        for expected in [40, 80, 160, 320, 360, 360] {
+            pace.pause(40);
+            let until = pace.0.lock().unwrap().paused_until.unwrap();
+            let left = (until - Instant::now()).as_secs().div_ceil(60);
+            assert_eq!(left, expected);
+        }
+        assert!(pace.paused());
+    }
+
+    #[test]
+    fn uploads_only_go_to_1fichier() {
+        let (limits, pace) = (Arc::new(Limits::unlimited()), Arc::default());
+        let client = OneFichier::new(NetPolicy::STRICT, limits, pace).unwrap();
+        assert!(client.upload_host("up3.1fichier.com").is_some());
+        for host in [
+            "evil.example",
+            "evil.example/?.1fichier.com",
+            "http://127.0.0.1",
+        ] {
+            assert!(client.upload_host(host).is_none(), "{host}");
+        }
     }
 }

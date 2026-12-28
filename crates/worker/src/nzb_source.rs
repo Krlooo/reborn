@@ -785,7 +785,7 @@ fn quoted_subject_name(subject: &str) -> Option<String> {
     (!name.is_empty() && !name.chars().any(char::is_control)).then(|| name.to_owned())
 }
 
-fn map_nntp_error(e: NntpError) -> SourceError {
+pub(crate) fn map_nntp_error(e: NntpError) -> SourceError {
     if e.is_account_problem() {
         return SourceError::Auth(reborn_core::redact(&e.to_string()));
     }

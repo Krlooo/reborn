@@ -1,0 +1,352 @@
+//! The copy loop against the three doubles: coordinator, Usenet and 1Fichier.
+
+use reborn_core::Secret;
+use reborn_nntp::NntpConfig;
+use reborn_nzb::{Nzb, NzbFile, Segment};
+use reborn_par2::{Par2Config, StreamingPar2};
+use reborn_providers::net_guard::NetPolicy;
+use reborn_testkit::coordinator_mock::CoordinatorMock;
+use reborn_testkit::nntp_server::{MockNntp, MockNntpConfig, StoredArticle};
+use reborn_testkit::onefichier_mock::OneFichierMock;
+use reborn_testkit::synthetic;
+use reborn_transfer::Limits;
+use reborn_worker::coordinated::CoordinatorClient;
+use reborn_worker::copy::CopyRunner;
+use reborn_worker::nzb_source::NzbFetch;
+use reborn_worker::onefichier::{OneFichier, Pace};
+use reborn_worker::runner::WorkerError;
+use sha2::Digest;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio_util::sync::CancellationToken;
+
+const PART: usize = 10_000;
+
+struct Env {
+    coordinator: CoordinatorMock,
+    nntp: MockNntp,
+    onefichier: OneFichierMock,
+    runner: CopyRunner,
+    stop: CancellationToken,
+}
+
+async fn env(usenet: MockNntpConfig) -> Env {
+    let coordinator = CoordinatorMock::start().await;
+    coordinator.enable_copy();
+    let tls = usenet.tls;
+    let nntp = MockNntp::start(usenet).await;
+    let onefichier = OneFichierMock::start().await;
+    let (_, token) = coordinator.register_worker("copier");
+    let runner = CopyRunner {
+        client: Arc::new(CoordinatorClient::new(&coordinator.url, Secret::new(token)).unwrap()),
+        nntp: NntpConfig::new("127.0.0.1", nntp.addr.port(), tls)
+            .with_credentials("user", Secret::new("pass")),
+        fallbacks: Vec::new(),
+        fetch: NzbFetch::SEQUENTIAL,
+        onefichier: OneFichier::new(
+            NetPolicy::LOCAL_TESTING,
+            Arc::new(Limits::unlimited()),
+            Arc::new(Pace::default()),
+        )
+        .unwrap()
+        .with_base(&onefichier.api_base()),
+        renew_every: Duration::from_millis(100),
+    };
+    Env {
+        coordinator,
+        nntp,
+        onefichier,
+        runner,
+        stop: CancellationToken::new(),
+    }
+}
+
+impl Env {
+    /// Puts `data` on the Usenet double and returns its NZB entry.
+    fn post(&self, name: &str, data: &[u8]) -> NzbFile {
+        let total = data.len().div_ceil(PART) as u32;
+        let mut segments = Vec::new();
+        for (i, chunk) in data.chunks(PART).enumerate() {
+            let mut body = Vec::new();
+            let header = reborn_yenc::PartHeader {
+                name,
+                part: i as u32 + 1,
+                total,
+                file_size: data.len() as u64,
+                offset: (i * PART) as u64,
+                file_crc32: None,
+                line_len: 128,
+            };
+            reborn_yenc::encode_part(chunk, &header, &mut body).unwrap();
+            let message_id = format!("{name}-{i}@mock.example");
+            segments.push(Segment {
+                number: i as u32 + 1,
+                bytes: body.len() as u64,
+                message_id: message_id.clone(),
+            });
+            let article = StoredArticle {
+                headers: String::new(),
+                body: Some(body),
+                part_crc32: None,
+                part_offset: None,
+                part_len: None,
+            };
+            let mut articles = self.nntp.state.articles.lock().unwrap();
+            articles.insert(message_id, article);
+        }
+        NzbFile {
+            poster: "poster@mock.example".into(),
+            date: 1,
+            subject: format!("\"{name}\" yEnc (1/{total})"),
+            groups: vec!["alt.binaries.test".into()],
+            segments,
+        }
+    }
+
+    /// Queues the copy of `name`, one of `files`.
+    fn queue(&self, files: Vec<NzbFile>, name: &str, data: &[u8]) -> i64 {
+        let nzb = Nzb {
+            files,
+            ..Default::default()
+        };
+        let sha256 = data_encoding::HEXLOWER.encode(&sha2::Sha256::digest(data));
+        let xml = nzb.to_xml().unwrap();
+        self.coordinator
+            .enqueue_copy("nzb1", &xml, name, data.len() as i64, &sha256)
+    }
+
+    /// Waits until 1Fichier has seen the copy get somewhere.
+    async fn until(&self, done: impl Fn(&OneFichierMock) -> bool) {
+        let waiting = async {
+            while !done(&self.onefichier) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        let waited = tokio::time::timeout(Duration::from_secs(20), waiting).await;
+        waited.expect("the copy never got there");
+    }
+
+    async fn run(&self) -> Result<bool, WorkerError> {
+        tokio::time::timeout(Duration::from_secs(30), self.runner.run_once(&self.stop))
+            .await
+            .expect("the copy never ended")
+    }
+}
+
+#[tokio::test]
+async fn uploads_only_the_claimed_file_and_reports_its_link() {
+    let e = env(MockNntpConfig::default()).await;
+    let (first, second) = (
+        synthetic::bytes(1, 0, 25_000),
+        synthetic::bytes(2, 0, 31_234),
+    );
+    let files = vec![e.post("e01.mkv", &first), e.post("e02.mkv", &second)];
+    let task = e.queue(files, "e02.mkv", &second);
+
+    assert!(e.run().await.unwrap());
+
+    assert_eq!(e.onefichier.uploads(), 1);
+    assert_eq!(e.onefichier.blob("f1").unwrap(), second);
+    let name = e.onefichier.name("f1").unwrap();
+    assert!(name.ends_with(".mkv") && !name.contains("e02"), "{name}");
+    let reports = e.coordinator.copy_reports();
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].0, task);
+    assert_eq!(reports[0].1["staging_url"], "https://1fichier.com/?f1");
+    assert_eq!(reports[0].1["remove_code"], "rmf1");
+    assert_eq!(reports[0].1["size"], 31_234);
+    assert!(e.coordinator.copy_fails().is_empty());
+
+    assert!(!e.run().await.unwrap(), "nothing else to copy");
+}
+
+#[tokio::test]
+async fn a_file_missing_an_article_is_never_uploaded() {
+    let e = env(MockNntpConfig::default()).await;
+    let data = synthetic::bytes(3, 0, 45_000);
+    let file = e.post("film.mkv", &data);
+    e.nntp.remove_article(&file.segments[3].message_id);
+    let task = e.queue(vec![file], "film.mkv", &data);
+
+    assert!(e.run().await.unwrap());
+
+    assert_eq!(e.onefichier.uploads_started(), 0);
+    let fails = e.coordinator.copy_fails();
+    assert_eq!(fails.len(), 1);
+    assert_eq!((fails[0].0, fails[0].2), (task, false), "{fails:?}");
+}
+
+#[tokio::test]
+async fn a_missing_article_is_rebuilt_with_par2() {
+    let e = env(MockNntpConfig::default()).await;
+    let data = synthetic::bytes(4, 0, 90_000);
+    let config = Par2Config {
+        redundancy_percent: 50,
+        max_ram_bytes: Some(32 * 1024 * 1024),
+    };
+    let size = data.len() as u64;
+    let mut parity = StreamingPar2::new("film.mkv".into(), 1, size, PART as u64, config).unwrap();
+    for chunk in data.chunks(PART) {
+        parity.push_bytes(bytes::Bytes::copy_from_slice(chunk));
+    }
+    let mut files = vec![e.post("film.mkv", &data)];
+    for volume in parity.finish().unwrap() {
+        files.push(e.post(&volume.file_name, &volume.to_vec()));
+    }
+    e.nntp.remove_article(&files[0].segments[5].message_id);
+    e.queue(files, "film.mkv", &data);
+
+    assert!(e.run().await.unwrap());
+
+    assert_eq!(e.onefichier.blob("f1").unwrap(), data);
+    assert_eq!(e.coordinator.copy_reports().len(), 1);
+}
+
+#[tokio::test]
+async fn content_that_is_not_the_catalogs_is_never_completed() {
+    let e = env(MockNntpConfig::default()).await;
+    let (posted, expected) = (
+        synthetic::bytes(5, 0, 25_000),
+        synthetic::bytes(6, 0, 25_000),
+    );
+    let file = e.post("film.mkv", &posted);
+    let task = e.queue(vec![file], "film.mkv", &expected);
+
+    assert!(e.run().await.unwrap());
+
+    assert_eq!(e.onefichier.uploads(), 0);
+    let fails = e.coordinator.copy_fails();
+    assert_eq!(fails.len(), 1);
+    assert_eq!((fails[0].0, fails[0].2), (task, false), "{fails:?}");
+}
+
+#[tokio::test]
+async fn a_blocked_ip_releases_the_task_and_asks_nothing_more() {
+    let e = env(MockNntpConfig::default()).await;
+    let data = synthetic::bytes(7, 0, 25_000);
+    let file = e.post("film.mkv", &data);
+    let task = e.queue(vec![file], "film.mkv", &data);
+    e.onefichier.lock_ip(true);
+
+    assert!(e.run().await.is_err(), "the caller has to wait");
+
+    let fails = e.coordinator.copy_fails();
+    assert_eq!(fails.len(), 1);
+    assert_eq!((fails[0].0, fails[0].2), (task, true), "{fails:?}");
+    assert!(e.runner.onefichier.paused());
+    let asked = e.onefichier.requests();
+    assert!(e.run().await.is_err());
+    assert_eq!(e.onefichier.requests(), asked, "1Fichier is left alone");
+}
+
+/// The same as any other failure to connect: nothing was read of the file.
+#[tokio::test]
+async fn a_failing_usenet_handshake_releases_the_task() {
+    let e = env(MockNntpConfig {
+        tls: true, // with a certificate nobody trusts
+        ..Default::default()
+    })
+    .await;
+    let data = synthetic::bytes(12, 0, 25_000);
+    let file = e.post("film.mkv", &data);
+    let task = e.queue(vec![file], "film.mkv", &data);
+
+    assert!(e.run().await.is_err(), "the caller has to wait");
+
+    let fails = e.coordinator.copy_fails();
+    assert_eq!(fails.len(), 1);
+    assert_eq!((fails[0].0, fails[0].2), (task, true), "{fails:?}");
+}
+
+/// Otherwise a bad hour of 1Fichier would spend the attempts of every task.
+#[tokio::test]
+async fn an_outage_spends_one_attempt_and_pauses() {
+    let e = env(MockNntpConfig::default()).await;
+    let data = synthetic::bytes(11, 0, 25_000);
+    let file = e.post("film.mkv", &data);
+    let task = e.queue(vec![file], "film.mkv", &data);
+    e.onefichier.fail_uploads(true);
+
+    assert!(e.run().await.unwrap());
+
+    let fails = e.coordinator.copy_fails();
+    assert_eq!(fails.len(), 1);
+    assert_eq!((fails[0].0, fails[0].2), (task, false), "{fails:?}");
+    assert!(e.runner.onefichier.paused());
+}
+
+#[tokio::test]
+async fn a_lost_lease_drops_the_upload() {
+    let e = env(MockNntpConfig {
+        body_delay: Duration::from_millis(300),
+        ..Default::default()
+    })
+    .await;
+    let data = synthetic::bytes(8, 0, 150_000);
+    let file = e.post("film.mkv", &data);
+    let task = e.queue(vec![file], "film.mkv", &data);
+
+    let lose = async {
+        e.until(|onefichier| onefichier.uploads_started() == 1)
+            .await;
+        e.coordinator.lose_copy_lease(task);
+    };
+    let (out, ()) = tokio::join!(e.run(), lose);
+
+    assert!(out.is_err());
+    assert_eq!(
+        e.onefichier.uploads(),
+        0,
+        "the upload went on without a lease"
+    );
+    assert!(e.coordinator.copy_reports().is_empty());
+}
+
+#[tokio::test]
+async fn stopping_mid_upload_gives_the_task_back() {
+    let e = env(MockNntpConfig {
+        body_delay: Duration::from_millis(300),
+        ..Default::default()
+    })
+    .await;
+    let data = synthetic::bytes(9, 0, 150_000);
+    let file = e.post("film.mkv", &data);
+    let task = e.queue(vec![file], "film.mkv", &data);
+
+    let stop = async {
+        e.until(|onefichier| onefichier.uploads_started() == 1)
+            .await;
+        e.stop.cancel();
+    };
+    let (_, ()) = tokio::join!(e.run(), stop);
+
+    assert_eq!(e.onefichier.uploads(), 0);
+    let fails = e.coordinator.copy_fails();
+    assert_eq!((fails[0].0, fails[0].2), (task, true), "{fails:?}");
+}
+
+#[tokio::test]
+async fn a_restarting_coordinator_and_end_pl_do_not_waste_the_upload() {
+    let e = env(MockNntpConfig {
+        body_delay: Duration::from_millis(100),
+        ..Default::default()
+    })
+    .await;
+    let data = synthetic::bytes(10, 0, 50_000);
+    let file = e.post("film.mkv", &data);
+    e.queue(vec![file], "film.mkv", &data);
+    e.onefichier.fail_end_pl(1);
+    let restart = async {
+        e.coordinator.restart_behind_proxy(2);
+        e.until(|onefichier| onefichier.uploads() == 1).await;
+        // Again, now for the last renewals and the report.
+        e.coordinator.restart_behind_proxy(8);
+    };
+
+    let (ran, ()) = tokio::join!(e.run(), restart);
+
+    assert!(ran.unwrap());
+    assert_eq!(e.onefichier.uploads(), 1, "the file was uploaded again");
+    assert_eq!(e.coordinator.copy_reports().len(), 1);
+    assert!(e.coordinator.copy_fails().is_empty());
+}

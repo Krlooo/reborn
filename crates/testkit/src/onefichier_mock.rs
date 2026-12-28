@@ -1,9 +1,10 @@
 //! In-process mock of the 1Fichier API v1: the guest upload
 //! (`get_upload_server`, `upload.cgi`, `end.pl`) and the account calls the
 //! coordinator verification uses (`file/cp.cgi`, `download/get_token.cgi`,
-//! `file/rm.cgi`).
+//! `file/rm.cgi`). Answers have the shape shown in
+//! <https://1fichier.com/api.html>.
 
-use axum::body::Bytes;
+use axum::body::{Body, to_bytes};
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -19,10 +20,13 @@ struct MockState {
     base: String,
     api_key: String,
     blobs: Mutex<HashMap<String, Vec<u8>>>,
-    next: AtomicU64,
+    names: Mutex<HashMap<String, String>>,
+    requests: AtomicU64,
+    uploads_started: AtomicU64,
     uploads: AtomicU64,
     upload_fail: AtomicBool,
-    upload_forbid: AtomicBool,
+    ip_locked: AtomicBool,
+    end_pl_failures: AtomicU64,
     cp_fail: AtomicBool,
 }
 
@@ -41,8 +45,31 @@ fn id_of(url: &str) -> String {
         .to_string()
 }
 
-async fn get_upload_server(State(s): State<Arc<MockState>>) -> Json<Value> {
-    Json(json!({ "url": s.base, "id": "up1" }))
+/// Counts a guest request; the answer to all of them while the IP is locked
+/// (the message Nebula's client recognises).
+fn locked(s: &MockState) -> Option<Response> {
+    s.requests.fetch_add(1, Ordering::Relaxed);
+    s.ip_locked.load(Ordering::Relaxed).then(|| {
+        let body = json!({ "status": "KO", "message": "IP Locked" });
+        (StatusCode::FORBIDDEN, Json(body)).into_response()
+    })
+}
+
+async fn get_upload_server(State(s): State<Arc<MockState>>) -> Response {
+    if let Some(r) = locked(&s) {
+        return r;
+    }
+    Json(json!({ "url": s.base, "id": "up1" })).into_response()
+}
+
+/// The `filename` of a one-part multipart body.
+fn multipart_name(raw: &[u8]) -> String {
+    let head = String::from_utf8_lossy(&raw[..raw.len().min(1024)]).into_owned();
+    head.split("filename=\"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .unwrap_or_default()
+        .to_string()
 }
 
 /// The file bytes of a one-part multipart body.
@@ -60,16 +87,24 @@ fn multipart_body(raw: &[u8]) -> Vec<u8> {
     raw[start..end.min(raw.len())].to_vec()
 }
 
-async fn upload(State(s): State<Arc<MockState>>, body: Bytes) -> Response {
-    if s.upload_forbid.load(Ordering::Relaxed) {
-        return StatusCode::FORBIDDEN.into_response();
+async fn upload(State(s): State<Arc<MockState>>, body: Body) -> Response {
+    if let Some(r) = locked(&s) {
+        return r;
     }
+    s.uploads_started.fetch_add(1, Ordering::Relaxed);
+    // A body cut short is an upload that never happened.
+    let Ok(body) = to_bytes(body, usize::MAX).await else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
     if s.upload_fail.load(Ordering::Relaxed) {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
-    s.uploads.fetch_add(1, Ordering::Relaxed);
-    let n = s.next.fetch_add(1, Ordering::Relaxed) + 1;
+    let n = s.uploads.fetch_add(1, Ordering::Relaxed) + 1;
     let id = format!("f{n}");
+    s.names
+        .lock()
+        .unwrap()
+        .insert(id.clone(), multipart_name(&body));
     s.blobs
         .lock()
         .unwrap()
@@ -84,7 +119,17 @@ async fn upload(State(s): State<Arc<MockState>>, body: Bytes) -> Response {
 async fn end_pl(
     State(s): State<Arc<MockState>>,
     Query(q): Query<HashMap<String, String>>,
-) -> Json<Value> {
+) -> Response {
+    if let Some(r) = locked(&s) {
+        return r;
+    }
+    let left = &s.end_pl_failures;
+    if left
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+        .is_ok()
+    {
+        return StatusCode::BAD_GATEWAY.into_response();
+    }
     let id = q.get("xid").cloned().unwrap_or_default();
     let size = s
         .blobs
@@ -97,12 +142,13 @@ async fn end_pl(
         "incoming": 1,
         "links": [{
             "download": format!("https://1fichier.com/?{id}"),
-            "filename": format!("{id}.bin"),
-            "remove": format!("rm{id}"),
+            "filename": s.names.lock().unwrap().get(&id),
+            "remove": format!("https://1fichier.com/remove/{id}/rm{id}"),
             "size": size.to_string(),
             "whirlpool": "0".repeat(64),
         }]
     }))
+    .into_response()
 }
 
 async fn copy(
@@ -207,12 +253,15 @@ impl OneFichierMock {
         let state = Arc::new(MockState {
             base: format!("http://{addr}"),
             api_key: key.to_string(),
-            blobs: Mutex::new(HashMap::new()),
-            next: AtomicU64::new(0),
-            uploads: AtomicU64::new(0),
-            upload_fail: AtomicBool::new(false),
-            upload_forbid: AtomicBool::new(false),
-            cp_fail: AtomicBool::new(false),
+            blobs: Mutex::default(),
+            names: Mutex::default(),
+            requests: AtomicU64::default(),
+            uploads_started: AtomicU64::default(),
+            uploads: AtomicU64::default(),
+            upload_fail: AtomicBool::default(),
+            ip_locked: AtomicBool::default(),
+            end_pl_failures: AtomicU64::default(),
+            cp_fail: AtomicBool::default(),
         });
         let app = Router::new()
             .route("/v1/upload/get_upload_server.cgi", post(get_upload_server))
@@ -237,8 +286,24 @@ impl OneFichierMock {
         format!("http://{}/v1", self.addr)
     }
 
+    /// Uploads received to the last byte.
     pub fn uploads(&self) -> u64 {
         self.state.uploads.load(Ordering::Relaxed)
+    }
+
+    /// Uploads begun, also the ones cut short.
+    pub fn uploads_started(&self) -> u64 {
+        self.state.uploads_started.load(Ordering::Relaxed)
+    }
+
+    /// Guest requests answered (upload server, upload and report).
+    pub fn requests(&self) -> u64 {
+        self.state.requests.load(Ordering::Relaxed)
+    }
+
+    /// The remote name the upload `id` was given.
+    pub fn name(&self, id: &str) -> Option<String> {
+        self.state.names.lock().unwrap().get(id).cloned()
     }
 
     /// The bytes stored under `id` (`f1`, `f2`… for uploads; `central<id>` for copies).
@@ -258,9 +323,14 @@ impl OneFichierMock {
         self.state.upload_fail.store(fail, Ordering::Relaxed);
     }
 
-    /// Answers 403 to upload.cgi (1Fichier's IP lock).
-    pub fn forbid_uploads(&self, forbid: bool) {
-        self.state.upload_forbid.store(forbid, Ordering::Relaxed);
+    /// Blocks the IP: every guest request gets 1Fichier's «IP Locked».
+    pub fn lock_ip(&self, locked: bool) {
+        self.state.ip_locked.store(locked, Ordering::Relaxed);
+    }
+
+    /// Answers the next `n` requests to end.pl with a server error.
+    pub fn fail_end_pl(&self, n: u64) {
+        self.state.end_pl_failures.store(n, Ordering::Relaxed);
     }
 
     pub fn fail_copy(&self, fail: bool) {

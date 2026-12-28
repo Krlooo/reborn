@@ -3,11 +3,16 @@
 //! What the coordinator can and cannot do (by construction of the protocol):
 //! * it sends links and *recommended* limits; the worker applies
 //!   `min(local, recommended)`, so a coordinator can only lower limits;
+//! * only if the user turned copies on, it sends NZBs whose files the worker
+//!   uploads to 1Fichier, and nowhere else (see [`crate::copy`]);
 //! * it never receives AllDebrid/Usenet credentials, download URLs or local
 //!   paths, and has no way to make the worker run commands or read files;
 //! * joining requires the user's explicit consent and can be undone at any
 //!   time ([`leave`]).
 
+use crate::copy::CopyRunner;
+use crate::nzb_source::{DEFAULT_PIPELINE, NzbFetch};
+use crate::onefichier::OneFichier;
 use crate::runner::{JobResult, RunObserver, WorkerContext, WorkerError};
 use crate::schedule::Availability;
 use crate::secrets::names;
@@ -169,14 +174,12 @@ impl CoordinatorClient {
 
     // ───── Copy (Usenet -> 1Fichier) ─────
 
-    #[allow(dead_code)]
     pub(crate) async fn copy_claim(&self) -> Result<crate::copy::CopyClaimResponse, CoordError> {
         self.post("copy/claim", &serde_json::json!({}), true)
             .await?
             .ok_or_else(|| CoordError::Http("no copy claim response".into()))
     }
 
-    #[allow(dead_code)]
     pub(crate) async fn copy_nzb(
         &self,
         task_id: i64,
@@ -203,7 +206,6 @@ impl CoordinatorClient {
         }
     }
 
-    #[allow(dead_code)]
     pub(crate) async fn copy_renew(
         &self,
         task_id: i64,
@@ -222,7 +224,6 @@ impl CoordinatorClient {
             .ok_or_else(|| CoordError::Http("no lease_expires_at".into()))
     }
 
-    #[allow(dead_code)]
     pub(crate) async fn copy_report(
         &self,
         task_id: i64,
@@ -233,7 +234,6 @@ impl CoordinatorClient {
             .map(|_| ())
     }
 
-    #[allow(dead_code)]
     pub(crate) async fn copy_fail(
         &self,
         task_id: i64,
@@ -1186,6 +1186,32 @@ const DELIVERY_LIMIT: Duration = Duration::from_secs(2 * 60);
 /// (AllDebrid unlocks expire).
 const MAX_PREFETCH_AGE: Duration = Duration::from_secs(10 * 60);
 
+/// Copies Usenet files to 1Fichier, if the user turned it on and there is an
+/// account to download from.
+fn copy_runner(ctx: &WorkerContext, client: &Arc<CoordinatorClient>) -> Option<CopyRunner> {
+    if !ctx.config.coordinator.copy_to_1fichier {
+        return None;
+    }
+    let (nntp, fallbacks) = ctx.download_nntp().ok()?;
+    let (limits, pace) = (Arc::clone(&ctx.limits), Arc::clone(&ctx.onefichier_pace));
+    let mut onefichier = OneFichier::new(ctx.overrides.policy, limits, pace).ok()?;
+    if let Some(base) = &ctx.overrides.onefichier_api_base {
+        onefichier = onefichier.with_base(base);
+    }
+    Some(CopyRunner {
+        client: Arc::clone(client),
+        nntp,
+        fallbacks,
+        fetch: NzbFetch {
+            connections: ctx.job_connections(ctx.source_profile().ok()?),
+            pipeline: DEFAULT_PIPELINE,
+            split: None,
+        },
+        onefichier,
+        renew_every: Duration::from_secs(60),
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_inner(
     ctx: Arc<WorkerContext>,
@@ -1200,23 +1226,7 @@ async fn run_inner(
 ) -> Result<LoopExit, WorkerError> {
     let to_err = |e: CoordError| WorkerError::Other(e.to_string());
     let can_upload = ctx.config.active_profile().is_some();
-    let copy_runner = if ctx.config.coordinator.copy_to_1fichier {
-        ctx.source_profile().ok().and_then(|profile| {
-            let nntp = ctx.nntp_config(profile).ok()?;
-            let mut onefichier = crate::onefichier::OneFichier::new(ctx.overrides.policy).ok()?;
-            if let Some(base) = &ctx.overrides.onefichier_api_base {
-                onefichier = onefichier.with_base(base);
-            }
-            Some(crate::copy::CopyRunner {
-                client: Arc::clone(&client),
-                nntp,
-                fallbacks: Vec::new(),
-                onefichier,
-            })
-        })
-    } else {
-        None
-    };
+    let copy_runner = copy_runner(&ctx, &client);
     let mut prev_tail = None;
     let mut jobs_run = 0u64;
     loop {
@@ -1276,28 +1286,23 @@ async fn run_inner(
             continue;
         }
         if !can_upload {
-            // Opt-in copy to 1Fichier: one task while the queue would idle.
             if let Some(runner) = &copy_runner
-                && !stop.is_cancelled()
+                && !runner.onefichier.paused()
+                && ctx.availability().await.is_available()
                 && !updates.is_ready()
             {
-                let avail = ctx.availability().await;
-                if avail.is_available()
-                    && let Ok(permit) = Arc::clone(&ctx.job_slots).acquire_owned().await
-                {
-                    let transfer = ctx.replica.begin_transfer().await;
-                    let out = runner.run_once(&stop).await;
-                    drop(transfer);
-                    drop(permit);
-                    match out {
-                        Ok(true) => continue,
-                        Ok(false) => {}
-                        Err(_) => {
-                            // Released (IP lock, NNTP down): wait before asking again.
-                            idle_sleep(Duration::from_secs(60), &stop, &updates).await;
-                            continue;
-                        }
-                    }
+                let _turn = tokio::select! {
+                    turn = async {
+                        (ctx.job_slots.acquire().await, ctx.replica.begin_transfer().await)
+                    } => turn,
+                    _ = stop.cancelled() => continue,
+                };
+                match runner.run_once(&stop).await {
+                    Ok(true) => continue,
+                    Ok(false) => {}
+                    Err(e) if e.is_account_problem() => return Err(e),
+                    // Parked below, like any other wait: an update may restart.
+                    Err(e) => tracing::warn!(error = %e, "copy to 1Fichier not finished"),
                 }
             }
             // Keep the replica loop available without leasing any upload jobs.

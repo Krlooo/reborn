@@ -1,10 +1,12 @@
 //! On-demand PAR2 repair for the files of an imported NZB.
 
-use crate::nzb_source::{NzbByteSource, NzbFetch, repair_disk_error, stage_for_repair};
+use crate::nzb_source::{
+    NzbByteSource, NzbFetch, map_nntp_error, repair_disk_error, stage_for_repair,
+};
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures::stream::{self, BoxStream, StreamExt};
-use reborn_nntp::NntpConfig;
+use reborn_nntp::{NntpConfig, NntpError, availability};
 use reborn_nzb::{NzbFile, published_file_name};
 use reborn_par2::repair_packets::{RecoverySet, read_recovery_sets};
 use reborn_providers::{ByteSource, LocalFileSource, OpenedStream, SourceError, Validators};
@@ -100,6 +102,49 @@ impl NzbRepair {
             }
             Err(error) => Err(error),
         }
+    }
+
+    /// Opens a file for a reader that cannot wait half way through, like an
+    /// open upload: every article is looked up first (`STAT`), and a file
+    /// that misses some on all the accounts is rebuilt before this returns
+    /// (the last value: whether it was).
+    pub(crate) async fn open_complete(
+        &self,
+        index: usize,
+        fetch: NzbFetch,
+    ) -> Result<(Arc<dyn ByteSource>, u64, bool), SourceError> {
+        let file = self.files.get(index).ok_or(SourceError::Changed)?;
+        let mut missing: Vec<String> = file.segments.iter().map(|s| s.message_id.clone()).collect();
+        for (i, account) in std::iter::once(&self.config)
+            .chain(&self.fallbacks)
+            .enumerate()
+        {
+            let found = match availability::stat_all(account, &missing, fetch.connections).await {
+                Ok(found) => found,
+                // Not a word about the file: like any other failure to connect.
+                Err(e @ (NntpError::Tls(_) | NntpError::InsecurePlaintext)) if i == 0 => {
+                    return Err(SourceError::Network(e.to_string()));
+                }
+                Err(e) if i == 0 => return Err(map_nntp_error(e)),
+                Err(_) => continue,
+            };
+            let mut found = found.into_iter();
+            missing.retain(|_| found.next() != Some(true));
+        }
+        if missing.is_empty() {
+            let (config, fallbacks) = (self.config.clone(), self.fallbacks.clone());
+            let (source, size, _) =
+                NzbByteSource::inspect_with_fallbacks(config, fallbacks, file.clone()).await?;
+            return Ok((Arc::new(source.with_fetch(fetch)), size, false));
+        }
+        let name = published_file_name(&file.subject);
+        let missing = format!("{} articles missing", missing.len());
+        let repaired = self.recover(index, name, None, &fetch, &missing).await;
+        // Nothing about a repair is worth repeating at once: it may have
+        // downloaded the whole release.
+        let repaired = repaired.map_err(|e| SourceError::Gone(e.to_string()))?;
+        let size = repaired.size;
+        Ok((Arc::new(repaired), size, true))
     }
 
     async fn recover(
