@@ -167,6 +167,89 @@ impl CoordinatorClient {
             .map(|_| ())
     }
 
+    // ───── Copy (Usenet -> 1Fichier) ─────
+
+    #[allow(dead_code)]
+    pub(crate) async fn copy_claim(&self) -> Result<crate::copy::CopyClaimResponse, CoordError> {
+        self.post("copy/claim", &serde_json::json!({}), true)
+            .await?
+            .ok_or_else(|| CoordError::Http("no copy claim response".into()))
+    }
+
+    #[allow(dead_code)]
+    pub(crate) async fn copy_nzb(
+        &self,
+        task_id: i64,
+        lease_token: &str,
+    ) -> Result<Vec<u8>, CoordError> {
+        let r = self
+            .http
+            .get(format!("{}/api/v1/worker/copy/{task_id}/nzb", self.base()))
+            .bearer_auth(self.token.expose())
+            .header("x-lease-token", lease_token)
+            .timeout(Duration::from_secs(60))
+            .send()
+            .await
+            .map_err(|e| CoordError::Http(reborn_core::redact(&e.without_url().to_string())))?;
+        match r.status().as_u16() {
+            200 => r
+                .bytes()
+                .await
+                .map(|b| b.to_vec())
+                .map_err(|_| CoordError::Http("invalid copy nzb".into())),
+            401 | 403 => Err(CoordError::Unauthorized),
+            409 => Err(CoordError::Http("lease_lost".into())),
+            s => Err(CoordError::Http(format!("HTTP {s}"))),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) async fn copy_renew(
+        &self,
+        task_id: i64,
+        lease_token: &str,
+    ) -> Result<i64, CoordError> {
+        let v: serde_json::Value = self
+            .post(
+                &format!("copy/{task_id}/renew"),
+                &serde_json::json!({ "lease_token": lease_token }),
+                true,
+            )
+            .await?
+            .ok_or_else(|| CoordError::Http("no renew response".into()))?;
+        v["lease_expires_at"]
+            .as_i64()
+            .ok_or_else(|| CoordError::Http("no lease_expires_at".into()))
+    }
+
+    #[allow(dead_code)]
+    pub(crate) async fn copy_report(
+        &self,
+        task_id: i64,
+        body: &serde_json::Value,
+    ) -> Result<(), CoordError> {
+        self.post::<_, serde_json::Value>(&format!("copy/{task_id}/report"), body, true)
+            .await
+            .map(|_| ())
+    }
+
+    #[allow(dead_code)]
+    pub(crate) async fn copy_fail(
+        &self,
+        task_id: i64,
+        lease_token: &str,
+        error: &str,
+        release: bool,
+    ) -> Result<(), CoordError> {
+        self.post::<_, serde_json::Value>(
+            &format!("copy/{task_id}/fail"),
+            &serde_json::json!({ "lease_token": lease_token, "error": error, "release": release }),
+            true,
+        )
+        .await
+        .map(|_| ())
+    }
+
     pub async fn overview(&self) -> Result<proto::NetworkOverview, CoordError> {
         let r = self
             .http
