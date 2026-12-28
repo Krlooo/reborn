@@ -58,8 +58,12 @@ impl CopyRunner {
             tokio::spawn(async move {
                 loop {
                     tokio::time::sleep(Duration::from_secs(60)).await;
-                    if client.copy_renew(id, &token).await.is_err() {
-                        break;
+                    match client.copy_renew(id, &token).await {
+                        Ok(_) => {}
+                        // The lease is gone: stop renewing. A network error
+                        // is worth another try.
+                        Err(e) if e.to_string().contains("409") => break,
+                        Err(_) => {}
                     }
                 }
             })
@@ -100,7 +104,13 @@ impl CopyRunner {
         let (source, size, _name) =
             NzbByteSource::inspect_with_fallbacks(self.nntp.clone(), self.fallbacks.clone(), file)
                 .await
-                .map_err(|e| Fail::Worker(format!("copy source: {e}")))?;
+                .map_err(|e| match e {
+                    reborn_providers::SourceError::Gone(_)
+                    | reborn_providers::SourceError::Changed => {
+                        Fail::Permanent(format!("copy: article missing or changed: {e}"))
+                    }
+                    other => Fail::Worker(format!("copy source: {other}")),
+                })?;
         if size != a.size as u64 {
             return Err(Fail::Permanent(format!("copy: size {size} != {}", a.size)));
         }

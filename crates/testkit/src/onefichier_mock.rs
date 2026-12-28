@@ -22,6 +22,7 @@ struct MockState {
     next: AtomicU64,
     uploads: AtomicU64,
     upload_fail: AtomicBool,
+    upload_forbid: AtomicBool,
     cp_fail: AtomicBool,
 }
 
@@ -44,14 +45,35 @@ async fn get_upload_server(State(s): State<Arc<MockState>>) -> Json<Value> {
     Json(json!({ "url": s.base, "id": "up1" }))
 }
 
-async fn upload(State(s): State<Arc<MockState>>, _body: Bytes) -> Response {
+/// The file bytes of a one-part multipart body.
+fn multipart_body(raw: &[u8]) -> Vec<u8> {
+    let start = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|i| i + 4)
+        .unwrap_or(0);
+    let end = raw[start..]
+        .windows(3)
+        .rposition(|w| w == b"\r\n-")
+        .map(|i| start + i)
+        .unwrap_or(raw.len());
+    raw[start..end.min(raw.len())].to_vec()
+}
+
+async fn upload(State(s): State<Arc<MockState>>, body: Bytes) -> Response {
+    if s.upload_forbid.load(Ordering::Relaxed) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     if s.upload_fail.load(Ordering::Relaxed) {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
     s.uploads.fetch_add(1, Ordering::Relaxed);
     let n = s.next.fetch_add(1, Ordering::Relaxed) + 1;
     let id = format!("f{n}");
-    s.blobs.lock().unwrap().insert(id.clone(), _body.to_vec());
+    s.blobs
+        .lock()
+        .unwrap()
+        .insert(id.clone(), multipart_body(&body));
     (
         StatusCode::FOUND,
         [(header::LOCATION, format!("/end.pl?xid={id}"))],
@@ -189,6 +211,7 @@ impl OneFichierMock {
             next: AtomicU64::new(0),
             uploads: AtomicU64::new(0),
             upload_fail: AtomicBool::new(false),
+            upload_forbid: AtomicBool::new(false),
             cp_fail: AtomicBool::new(false),
         });
         let app = Router::new()
@@ -233,6 +256,11 @@ impl OneFichierMock {
 
     pub fn fail_uploads(&self, fail: bool) {
         self.state.upload_fail.store(fail, Ordering::Relaxed);
+    }
+
+    /// Answers 403 to upload.cgi (1Fichier's IP lock).
+    pub fn forbid_uploads(&self, forbid: bool) {
+        self.state.upload_forbid.store(forbid, Ordering::Relaxed);
     }
 
     pub fn fail_copy(&self, fail: bool) {
