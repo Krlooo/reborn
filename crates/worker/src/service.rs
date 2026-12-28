@@ -1028,6 +1028,7 @@ impl LocalService {
             source_usenet,
             destination,
             joined,
+            copy: ctx.config.coordinator.copy_to_1fichier,
         })
     }
 
@@ -1478,11 +1479,13 @@ struct Readiness {
     source_usenet: bool,
     destination: bool,
     joined: bool,
+    /// The worker opted in to copying Usenet files to 1Fichier.
+    copy: bool,
 }
 
 impl Readiness {
     fn complete(&self) -> bool {
-        self.source && self.destination && self.joined
+        self.joined && ((self.source && self.destination) || (self.copy && self.source_usenet))
     }
 }
 
