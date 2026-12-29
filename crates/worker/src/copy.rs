@@ -86,8 +86,9 @@ pub struct CopyRunner {
 /// Seconds before each try of a request the task cannot go on without.
 const TRIES: [u32; 5] = [0, 1, 5, 15, 60];
 
-/// Seconds a stopping worker waits for the answer to a whole upload.
-const STOP_WAIT: u32 = 60;
+/// Seconds a stopping worker waits for the answer to a whole upload. Short,
+/// to give the task back before [`CopySlot::give_back`] or Docker (10 s) end.
+const STOP_WAIT: u32 = 3;
 /// How long an undelivered link is tried. Meanwhile nothing else is copied.
 const KEEP_SECS: i64 = 24 * 3600;
 /// Longest that a 404 may only mean that the coordinator restarts.

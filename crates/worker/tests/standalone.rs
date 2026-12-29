@@ -895,6 +895,25 @@ async fn quitting_gives_the_copy_back() {
     l.end().await;
 }
 
+/// 1Fichier may take minutes to answer, and the program does not wait so long.
+#[tokio::test]
+async fn quitting_with_the_file_sent_gives_the_copy_back_too() {
+    let slot = Arc::new(std::sync::Mutex::new(None));
+    let keep = Arc::clone(&slot);
+    let l = CopyLoop::start(move |e, onefichier| {
+        onefichier.answer_after(Duration::from_secs(60));
+        *keep.lock().unwrap() = Some(Arc::clone(&e.ctx.copy_slot));
+    })
+    .await;
+    l.until("an upload", |l| l.onefichier.uploads_started() == 1)
+        .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let slot = slot.lock().unwrap().take().unwrap();
+    slot.give_back().await;
+    assert_eq!(l.coordinator.copy_pauses().len(), 1);
+    l.end().await;
+}
+
 /// As with any other job: the user has to know, and nothing is retried.
 #[tokio::test]
 async fn a_rejected_usenet_login_stops_the_copies() {
