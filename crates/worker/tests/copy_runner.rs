@@ -221,6 +221,47 @@ async fn content_that_is_not_the_catalogs_is_never_completed() {
     assert_eq!((fails[0].0, fails[0].2), (task, false), "{fails:?}");
 }
 
+/// An NZB imported from outside: no hash, and the size of its articles.
+fn queue_import(e: &Env, data: &[u8]) -> i64 {
+    let nzb = Nzb {
+        files: vec![e.post("film.mkv", data)],
+        ..Default::default()
+    };
+    let articles = nzb.files[0].segments.iter().map(|s| s.bytes as i64).sum();
+    let xml = nzb.to_xml().unwrap();
+    e.coordinator
+        .enqueue_copy("nzb1", &xml, "film.mkv", articles, "")
+}
+
+#[tokio::test]
+async fn the_file_of_an_imported_nzb_is_copied_with_its_real_size() {
+    let e = env(MockNntpConfig::default()).await;
+    let data = synthetic::bytes(5, 0, 25_000);
+    let task = queue_import(&e, &data);
+
+    assert!(e.run().await.unwrap());
+
+    assert_eq!(e.coordinator.copy_sizes(), [25_000]);
+    assert_eq!(e.onefichier.blob("f1").unwrap(), data);
+    let reports = e.coordinator.copy_reports();
+    assert_eq!(
+        (reports[0].0, &reports[0].1["size"]),
+        (task, &25_000.into())
+    );
+}
+
+#[tokio::test]
+async fn an_imported_file_that_is_already_copied_is_not_uploaded() {
+    let e = env(MockNntpConfig::default()).await;
+    queue_import(&e, &synthetic::bytes(5, 0, 25_000));
+    e.coordinator.know_copy(25_000);
+
+    assert!(e.run().await.is_err(), "it waits before it asks again");
+
+    assert_eq!(e.onefichier.uploads(), 0);
+    assert!(e.coordinator.copy_fails().iter().all(|f| f.2), "no attempt");
+}
+
 #[tokio::test]
 async fn a_blocked_ip_releases_the_task_and_asks_nothing_more() {
     let e = env(MockNntpConfig::default()).await;

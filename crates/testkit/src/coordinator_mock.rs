@@ -58,6 +58,9 @@ struct Inner {
     copy_fails: Vec<(i64, String, bool)>,
     copy_pauses: Vec<serde_json::Value>,
     copy_renewals: u32,
+    /// Sizes told before each upload, and the one that is already copied.
+    copy_sizes: Vec<i64>,
+    copy_known: Option<i64>,
     copy_claims: u32,
     /// Requests about a copy task still to answer with 404.
     proxy_404: u32,
@@ -780,6 +783,16 @@ impl CoordinatorMock {
         self.state.lock().unwrap().copy_pauses.clone()
     }
 
+    /// Exact sizes received before each upload.
+    pub fn copy_sizes(&self) -> Vec<i64> {
+        self.state.lock().unwrap().copy_sizes.clone()
+    }
+
+    /// A file of this size is already on 1Fichier.
+    pub fn know_copy(&self, size: i64) {
+        self.state.lock().unwrap().copy_known = Some(size);
+    }
+
     pub fn copy_renewals(&self) -> u32 {
         self.state.lock().unwrap().copy_renewals
     }
@@ -827,7 +840,7 @@ fn next_copy(s: &mut Inner, body: &serde_json::Value) -> Option<serde_json::Valu
         "lease_expires_at": now() + LEASE_SECS,
         "publish_name": t.publish_name,
         "size": t.size,
-        "sha256": t.sha256,
+        "sha256": (!t.sha256.is_empty()).then_some(&t.sha256),
     }))
 }
 
@@ -953,6 +966,12 @@ async fn copy_renew(
     if s.proxy_404 > 0 {
         s.proxy_404 -= 1;
         return StatusCode::NOT_FOUND.into_response();
+    }
+    if let Some(size) = body["size"].as_i64() {
+        s.copy_sizes.push(size);
+        if s.copy_known == Some(size) {
+            return StatusCode::CONFLICT.into_response();
+        }
     }
     s.copy_renewals += 1;
     Json(serde_json::json!({ "lease_expires_at": now() + LEASE_SECS })).into_response()

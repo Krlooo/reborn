@@ -27,6 +27,8 @@ pub struct CopyAssignment {
     /// The file of the NZB to upload: it can hold several.
     pub publish_name: String,
     pub size: u64,
+    /// `None` for an NZB imported from outside: `size` is then only what its
+    /// articles add up to.
     pub sha256: Option<String>,
 }
 
@@ -179,7 +181,7 @@ impl CopyRunner {
             // while nobody else takes the file.
             let _ = self
                 .client
-                .copy_renew(finished.task_id, &finished.lease_token)
+                .copy_renew(finished.task_id, &finished.lease_token, None)
                 .await;
             self.deliver(finished, Some(keep), &TRIES[..1]).await
         };
@@ -315,7 +317,10 @@ impl CopyRunner {
     async fn hold_lease(&self, a: &CopyAssignment) {
         loop {
             tokio::time::sleep(self.renew_every).await;
-            let renewed = self.client.copy_renew(a.task_id, &a.lease_token).await;
+            let renewed = self
+                .client
+                .copy_renew(a.task_id, &a.lease_token, None)
+                .await;
             let whole = self.onefichier.whole.load(Ordering::Relaxed);
             if renewed.is_err_and(|e| lost(&e)) && !whole {
                 return;
@@ -342,6 +347,26 @@ impl CopyRunner {
         Err(UploadError::Task(format!("no nzb: {last}")))
     }
 
+    /// Asks whether the file still has to be uploaded. It may have been
+    /// repaired by now, so an outage of a moment does not throw it away.
+    async fn ask_first(&self, a: &CopyAssignment, size: u64) -> Result<(), UploadError> {
+        let mut last = String::new();
+        for wait in TRIES {
+            tokio::time::sleep(self.second * wait).await;
+            let told = self
+                .client
+                .copy_renew(a.task_id, &a.lease_token, Some(size));
+            let Err(e) = told.await else { return Ok(()) };
+            last = e.to_string();
+            if lost(&e) {
+                break;
+            }
+        }
+        Err(UploadError::Worker(format!(
+            "not to be uploaded now: {last}"
+        )))
+    }
+
     async fn run_assignment(
         &self,
         a: &CopyAssignment,
@@ -358,9 +383,12 @@ impl CopyRunner {
         let (source, size, repaired) = repair
             .open_complete(index, self.fetch.clone(), self.second)
             .await?;
-        if size != a.size {
+        if a.sha256.is_some() && size != a.size {
             return Err(UploadError::Task(format!("size {size}, not {}", a.size)));
         }
+        // The task ends here, before anything is uploaded, when 1Fichier
+        // already has that file: of an imported NZB only now is it known.
+        self.ask_first(a, size).await?;
         let name = choose_publish_name(&a.publish_name, &random_name_id(), 0, 1);
         let end = self
             .onefichier
