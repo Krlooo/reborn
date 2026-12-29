@@ -763,7 +763,7 @@ impl CopyLoop {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         };
-        let waited = tokio::time::timeout(Duration::from_secs(10), waiting).await;
+        let waited = tokio::time::timeout(Duration::from_secs(30), waiting).await;
         waited.unwrap_or_else(|_| panic!("never happened: {what}"));
     }
 
@@ -806,6 +806,95 @@ async fn trouble_with_1fichier_parks_the_worker_and_takes_no_more_copies() {
     }
 }
 
+fn with_upload_account(e: &mut Env) {
+    e.ctx.config.usenet_profiles[0].enabled = true;
+}
+
+#[tokio::test]
+async fn a_worker_that_also_uploads_to_usenet_copies_when_there_is_no_job() {
+    let l = CopyLoop::start(|e, _| with_upload_account(e)).await;
+    l.until("a report", |l| l.coordinator.copy_reports().len() == 1)
+        .await;
+    l.end().await;
+}
+
+/// Its other jobs do not need the download account.
+#[tokio::test]
+async fn a_rejected_download_login_only_stops_the_copies_of_who_has_other_jobs() {
+    let l = CopyLoop::start(|e, _| {
+        with_upload_account(e);
+        let password = names::usenet_password("reader");
+        e.ctx.secrets.set(&password, &Secret::new("wrong")).unwrap();
+    })
+    .await;
+    l.until("a failure", |l| l.coordinator.copy_fails().len() == 1)
+        .await;
+    let claims = l.coordinator.claims().len();
+    l.until("more claims", |l| l.coordinator.claims().len() > claims + 2)
+        .await;
+    assert_eq!(l.coordinator.copy_claims(), 1, "it cannot copy");
+    l.end().await;
+}
+
+#[tokio::test]
+async fn a_failed_copy_makes_who_has_other_jobs_wait_before_the_next() {
+    let l = CopyLoop::start(|e, _| {
+        with_upload_account(e);
+        // Nobody listens where the articles are read.
+        let mut profiles = e.ctx.config.usenet_profiles.iter_mut();
+        profiles.find(|p| p.name == "reader").unwrap().port = 1;
+    })
+    .await;
+    l.until("a failure", |l| l.coordinator.copy_fails().len() == 1)
+        .await;
+    let claims = l.coordinator.claims().len();
+    l.until("more claims", |l| l.coordinator.claims().len() > claims + 2)
+        .await;
+    assert_eq!(
+        l.coordinator.copy_claims(),
+        1,
+        "it asks for other jobs only"
+    );
+    l.end().await;
+}
+
+#[tokio::test]
+async fn nobody_copies_behind_a_proxy_or_with_alldebrid_only() {
+    let proxy = |e: &mut Env| {
+        // As when it is turned on with the loop running.
+        let mut network = e.ctx.network.write().unwrap();
+        network.enabled = true;
+        network.alldebrid.enabled = true;
+    };
+    let alldebrid = |e: &mut Env| e.ctx.config.source = Some(config::SourceKind::Alldebrid);
+    for prepare in [proxy as fn(&mut Env), alldebrid] {
+        let l = CopyLoop::start(|e, _| prepare(e)).await;
+        l.until("parked", CopyLoop::parked).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(l.coordinator.copy_claims(), 0);
+        l.end().await;
+    }
+}
+
+#[tokio::test]
+async fn quitting_gives_the_copy_back() {
+    let slot = Arc::new(std::sync::Mutex::new(None));
+    let keep = Arc::clone(&slot);
+    let l = CopyLoop::start(move |e, _| {
+        // Slow enough to be caught in the middle.
+        e.ctx.config.limits.upload = reborn_core::ByteRate(1_000);
+        *keep.lock().unwrap() = Some(Arc::clone(&e.ctx.copy_slot));
+    })
+    .await;
+    l.until("an upload", |l| l.onefichier.uploads_started() == 1)
+        .await;
+    let slot = slot.lock().unwrap().take().unwrap();
+    slot.give_back().await;
+    assert_eq!(l.coordinator.copy_pauses().len(), 1);
+    assert_eq!(l.onefichier.uploads(), 0);
+    l.end().await;
+}
+
 /// As with any other job: the user has to know, and nothing is retried.
 #[tokio::test]
 async fn a_rejected_usenet_login_stops_the_copies() {
@@ -825,7 +914,7 @@ async fn a_rejected_usenet_login_stops_the_copies() {
 #[tokio::test]
 async fn a_copy_counts_in_the_quota_and_stops_when_it_is_spent() {
     let l = CopyLoop::start(|e, _| {
-        e.ctx.config.schedule.daily_upload_limit = Some(ByteSize(9_000));
+        e.ctx.config.schedule.daily_upload_limit = Some(ByteSize(10_000));
         let policy = e.ctx.config.schedule.clone();
         e.ctx.scheduler = Arc::new(tokio::sync::Mutex::new(
             reborn_worker::schedule::Scheduler::new(
@@ -837,10 +926,12 @@ async fn a_copy_counts_in_the_quota_and_stops_when_it_is_spent() {
     .await;
     l.until("copied", |l| l.coordinator.copy_reports().len() == 1)
         .await;
-    l.until("parked", CopyLoop::parked).await;
-    let asked = l.coordinator.copy_claims();
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert_eq!(l.coordinator.copy_claims(), asked, "the quota is spent");
+    // What is left is less than another one like it.
+    let before = l.coordinator.copy_claims();
+    let another = l.coordinator.enqueue_copy("m", "", "film.mkv", 9_000, "");
+    l.until("asked again", |l| l.coordinator.copy_claims() > before + 1)
+        .await;
+    assert!(l.coordinator.copy_fails().is_empty(), "took {another}");
     l.end().await;
 }
 

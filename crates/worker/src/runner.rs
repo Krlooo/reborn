@@ -248,6 +248,8 @@ pub struct WorkerContext {
     pub hoster_ban: Arc<crate::hoster_ban::HosterBan>,
     /// When 1Fichier may be asked again (shared across reloads).
     pub onefichier_pace: Arc<crate::onefichier::Pace>,
+    /// To give the copy in progress back before the program ends.
+    pub copy_slot: Arc<crate::copy::CopySlot>,
     /// Linked Telegram account (shared across reloads).
     pub telegram: Arc<crate::telegram::TelegramHub>,
     /// Browsers connected to the web interface as an origin (shared across reloads).
@@ -355,6 +357,7 @@ impl WorkerContext {
             alldebrid_cache: std::sync::Mutex::new(None),
             hoster_ban: Arc::new(crate::hoster_ban::HosterBan::load(suspended_store)),
             onefichier_pace: Arc::default(),
+            copy_slot: Arc::default(),
             telegram: Arc::default(),
             browser: Arc::default(),
         })
@@ -510,6 +513,15 @@ impl WorkerContext {
     /// NZB jobs need a Usenet account to download from, not AllDebrid.
     pub fn takes_nzb_jobs(&self) -> bool {
         self.config.accepts_nzb_links() && self.config.source_profile().is_some()
+    }
+
+    /// Whether it copies files from Usenet to 1Fichier. Those uploads do not
+    /// go through a proxy, so whoever uses one makes no copies.
+    pub fn takes_copies(&self) -> bool {
+        self.config.coordinator.copy_to_1fichier
+            && self.takes_nzb_jobs()
+            && !self.network.read().unwrap().in_use()
+            && (self.config.download_profiles().iter()).all(|p| self.nntp_config(p).is_ok())
     }
 
     /// The configured AllDebrid account cannot download: it is not premium.
@@ -1400,7 +1412,7 @@ fn is_bin(name: &str) -> bool {
         .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("bin"))
 }
 
-pub(crate) fn totals(p: &[Arc<Progress>]) -> (u64, u64) {
+fn totals(p: &[Arc<Progress>]) -> (u64, u64) {
     p.iter().fold((0, 0), |(d, u), x| {
         (
             d + x.bytes_downloaded.load(Ordering::Relaxed),

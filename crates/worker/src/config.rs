@@ -121,16 +121,32 @@ impl Default for ResourceLimits {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct CoordinatorSettings {
     pub enabled: bool,
     pub url: Option<String>,
     pub worker_id: Option<String>,
     /// Explicit consent recorded when joining (timestamp).
     pub consent_at: Option<i64>,
-    /// Opt-in: also copy Usenet files to 1Fichier (off by default).
-    #[serde(default)]
+    /// Also copy Usenet files to 1Fichier, like any other job.
+    #[serde(default = "yes")]
     pub copy_to_1fichier: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+impl Default for CoordinatorSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            url: None,
+            worker_id: None,
+            consent_at: None,
+            copy_to_1fichier: true,
+        }
+    }
 }
 
 /// Checker profile selection. `None` uses the legacy role=checker profile;
@@ -210,6 +226,11 @@ pub struct NetworkSettings {
 impl NetworkSettings {
     pub fn is_default(&self) -> bool {
         !self.enabled && self.alldebrid.is_default() && self.direct.is_default()
+    }
+
+    /// Whether anything goes through a proxy.
+    pub fn in_use(&self) -> bool {
+        self.enabled && (self.alldebrid.enabled || self.direct.enabled)
     }
 
     pub fn provider(&self, provider: ProxyProvider) -> &ProviderProxy {
@@ -625,6 +646,15 @@ impl WorkerConfig {
 #[allow(clippy::field_reassign_with_default)]
 mod tests {
     use super::*;
+
+    /// Like any other job, also for who updates with an older file.
+    #[test]
+    fn copies_are_on_unless_turned_off() {
+        assert!(CoordinatorSettings::default().copy_to_1fichier);
+        let read = |s: &str| serde_json::from_str::<CoordinatorSettings>(s).unwrap();
+        assert!(read(r#"{"enabled":true}"#).copy_to_1fichier);
+        assert!(!read(r#"{"enabled":true,"copy_to_1fichier":false}"#).copy_to_1fichier);
+    }
 
     fn profile() -> UsenetProfile {
         UsenetProfile {

@@ -112,7 +112,7 @@ struct Turn {
 }
 
 impl Pace {
-    fn paused(&self) -> bool {
+    pub(crate) fn paused(&self) -> bool {
         let until = self.0.lock().unwrap().paused_until;
         until.is_some_and(|t| t > Instant::now())
     }
@@ -284,6 +284,7 @@ impl OneFichier {
                     let len = chunk.len() as u64;
                     progress.bytes_downloaded.fetch_add(len, Ordering::Relaxed);
                     progress.bytes_uploaded.fetch_add(len, Ordering::Relaxed);
+                    progress.bytes_confirmed.fetch_add(len, Ordering::Relaxed);
                     hash.lock().unwrap().update(&chunk);
                     *moved.lock().unwrap() = Instant::now();
                     Ok(chunk)

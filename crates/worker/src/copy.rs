@@ -16,7 +16,7 @@ use reborn_transfer::naming::choose_publish_name;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
@@ -30,9 +30,44 @@ pub struct CopyAssignment {
     pub sha256: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-pub struct CopyClaimResponse {
-    pub assignment: Option<CopyAssignment>,
+/// What the worker has left for one copy; `None` is no limit.
+#[derive(Debug, Clone, Copy, Default, Serialize)]
+pub struct CopyRoom {
+    #[serde(rename = "copy_max_bytes", skip_serializing_if = "Option::is_none")]
+    pub bytes: Option<u64>,
+    #[serde(rename = "copy_max_secs", skip_serializing_if = "Option::is_none")]
+    pub secs: Option<u64>,
+}
+
+/// The copy in progress, for a program that is about to end.
+#[derive(Default)]
+pub struct CopySlot {
+    quit: std::sync::Mutex<CancellationToken>,
+    pub(crate) running: tokio::sync::Mutex<()>,
+    /// The download account was rejected: no more copies until the loop
+    /// starts again. Other jobs do not need it.
+    pub(crate) rejected: AtomicBool,
+    /// No other copy before this, after one that failed for a passing
+    /// reason. Other jobs go on.
+    pub(crate) rest_until: std::sync::Mutex<Option<std::time::Instant>>,
+}
+
+impl CopySlot {
+    pub(crate) fn quit(&self) -> CancellationToken {
+        self.quit.lock().unwrap().clone()
+    }
+
+    /// The program goes on after all.
+    pub fn reopen(&self) {
+        *self.quit.lock().unwrap() = CancellationToken::new();
+    }
+
+    /// Cuts the copy in progress and waits, not for long, until it is given
+    /// back. No other starts until [`Self::reopen`].
+    pub async fn give_back(&self) {
+        self.quit().cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(5), self.running.lock()).await;
+    }
 }
 
 /// Runs copy tasks against a coordinator.
@@ -157,31 +192,43 @@ impl CopyRunner {
         !keep.exists()
     }
 
-    /// Claims one task and runs it to the end, with nothing left in `keep`
-    /// (see [`Self::deliver_kept`]). An upload cannot be resumed, so a pause
-    /// of `control` gives it back. An error when the caller has to wait
-    /// before asking again, or stop if it is an account problem.
+    /// Claims one task, if there is one, and runs it.
     pub async fn run(
         &self,
         stop: &CancellationToken,
         control: &TransferControl,
         keep: Option<&Path>,
     ) -> Result<Ran, WorkerError> {
-        let claim = match self.client.copy_claim().await {
-            Ok(claim) => claim,
-            // An older coordinator has no copy queue.
-            Err(CoordError::Http(m)) if m == "HTTP 404" => return Ok(Ran::Nothing),
-            Err(e) => return Err(WorkerError::Other(e.to_string())),
-        };
-        let Some(a) = claim.assignment else {
-            return Ok(Ran::Nothing);
-        };
+        let room = Some(CopyRoom::default());
+        let claim = self.client.claim(false, false, false, None, room).await;
+        let claim = claim.map_err(|e| WorkerError::Other(e.to_string()))?;
+        match claim.copy {
+            Some(a) => self.run_assigned(&a, stop, control, keep, async {}).await,
+            None => Ok(Ran::Nothing),
+        }
+    }
+
+    /// Runs a task to the end once it is its `turn`, with nothing left in
+    /// `keep` (see [`Self::deliver_kept`]). An upload cannot be resumed, so a
+    /// pause of `control` gives it back. An error when the caller has to wait
+    /// before asking again, or stop if it is an account problem.
+    pub async fn run_assigned<T>(
+        &self,
+        a: &CopyAssignment,
+        stop: &CancellationToken,
+        control: &TransferControl,
+        keep: Option<&Path>,
+        turn: impl Future<Output = T>,
+    ) -> Result<Ran, WorkerError> {
         self.onefichier.whole.store(false, Ordering::Relaxed);
         let before = self.sent();
         let out = tokio::select! {
-            out = self.run_assignment(&a, keep) => out,
+            out = async {
+                let _turn = turn.await;
+                self.run_assignment(a, keep).await
+            } => out,
             // Not ours any more: there is nobody to tell.
-            _ = self.hold_lease(&a) => {
+            _ = self.hold_lease(a) => {
                 return Err(WorkerError::Other("the copy lost its lease".into()));
             }
             why = self.cut(stop, control, keep) => {
@@ -193,7 +240,7 @@ impl CopyRunner {
                     "secs": self.onefichier.began.lock().unwrap().elapsed().as_secs(),
                 });
                 tracing::info!(task = a.task_id, why, "copy given back");
-                self.fail(&a, why, true, Some(sent)).await;
+                self.fail(a, why, true, Some(sent)).await;
                 return Ok(Ran::Tried);
             }
         };
@@ -205,7 +252,7 @@ impl CopyRunner {
         tracing::warn!(task = a.task_id, release, error = %message, "copy failed");
         // A finished upload is still ours to deliver.
         if !keep.is_some_and(Path::exists) {
-            self.fail(&a, &message, release, None).await;
+            self.fail(a, &message, release, None).await;
         }
         match e {
             UploadError::Task(_) => Ok(Ran::Tried),
