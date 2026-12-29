@@ -45,7 +45,7 @@ pub struct CopySlot {
     quit: std::sync::Mutex<CancellationToken>,
     pub(crate) running: tokio::sync::Mutex<()>,
     /// The download account was rejected: no more copies until the loop
-    /// starts again. Other jobs do not need it.
+    /// starts again or a Usenet password is saved. Other jobs do not need it.
     pub(crate) rejected: AtomicBool,
     /// No other copy before this, after one that failed for a passing
     /// reason. Other jobs go on.

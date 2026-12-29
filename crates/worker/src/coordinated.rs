@@ -1610,13 +1610,12 @@ async fn run_inner(
                             &e.to_string(),
                             false,
                         );
-                    }
-                    if !can_upload {
-                        let _parked = ParkGuard::enter(&updates.parked);
-                        idle_sleep(timing.idle_poll, &stop, &updates).await;
-                    } else {
+                    } else if can_upload {
                         let until = std::time::Instant::now() + COPY_REST;
                         *ctx.copy_slot.rest_until.lock().unwrap() = Some(until);
+                    } else {
+                        let _parked = ParkGuard::enter(&updates.parked);
+                        idle_sleep(timing.idle_poll, &stop, &updates).await;
                     }
                 }
             }
