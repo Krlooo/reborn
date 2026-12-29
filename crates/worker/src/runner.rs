@@ -112,6 +112,8 @@ pub struct Overrides {
     /// Telegram account double (tests).
     pub telegram: Option<TelegramDouble>,
     pub ip_check_url: Option<String>,
+    /// 1Fichier API base (tests point it at the local mock).
+    pub onefichier_api_base: Option<String>,
     pub policy: NetPolicy,
     pub retry_base: Duration,
     pub schedule_tick: Duration,
@@ -123,6 +125,7 @@ impl Default for Overrides {
             alldebrid_base_url: None,
             telegram: None,
             ip_check_url: None,
+            onefichier_api_base: None,
             policy: NetPolicy::STRICT,
             retry_base: Duration::from_secs(15),
             schedule_tick: Duration::from_secs(15),
@@ -243,6 +246,8 @@ pub struct WorkerContext {
     alldebrid_cache: std::sync::Mutex<Option<CachedAllDebrid>>,
     /// AllDebrid accounts found soft-banned (shared across reloads).
     pub hoster_ban: Arc<crate::hoster_ban::HosterBan>,
+    /// When 1Fichier may be asked again (shared across reloads).
+    pub onefichier_pace: Arc<crate::onefichier::Pace>,
     /// Linked Telegram account (shared across reloads).
     pub telegram: Arc<crate::telegram::TelegramHub>,
     /// Browsers connected to the web interface as an origin (shared across reloads).
@@ -349,6 +354,7 @@ impl WorkerContext {
             upload_gate: std::sync::Mutex::new(None),
             alldebrid_cache: std::sync::Mutex::new(None),
             hoster_ban: Arc::new(crate::hoster_ban::HosterBan::load(suspended_store)),
+            onefichier_pace: Arc::default(),
             telegram: Arc::default(),
             browser: Arc::default(),
         })
@@ -471,7 +477,7 @@ impl WorkerContext {
     /// Connections of `p` one job may open: the profile's share of the
     /// account, divided between the transfers that may run at once (they
     /// all use the same account).
-    fn job_connections(&self, p: &UsenetProfile) -> usize {
+    pub(crate) fn job_connections(&self, p: &UsenetProfile) -> usize {
         (p.connections() / self.config.limits.max_concurrent_jobs.max(1)).max(1)
     }
 

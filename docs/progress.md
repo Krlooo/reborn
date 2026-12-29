@@ -1282,3 +1282,17 @@ catálogo de Nebula reales (Windows), y la comprobación en AllDebrid y el enví
 (Linux x64, Docker). **Pendiente:** repetirlo con esta versión, PeLis con un manifiesto real, el envío de
 Nebula con una cuenta real y macOS. La detección del idioma escuchando el audio, que venía en la misma
 propuesta, queda para otro cambio.
+
+## Copia de Usenet a 1Fichier
+
+**Implementado** en el worker (D51), apagado por defecto y sin pantalla: se activa con
+`"copy_to_1fichier": true` dentro de `coordinator` en `worker.json`. Necesita un coordinador con cola de
+copias y una cuenta de descarga de Usenet; no hace falta cuenta de 1Fichier. Respeta los límites de velocidad.
+
+**Simulado** con dobles de Usenet, 1Fichier y coordinador: varios archivos en un NZB, artículo que falta (con y
+sin PAR2), contenido distinto al del catálogo, IP bloqueada, 1Fichier caído, lease perdido, parada a mitad y
+coordinador que se reinicia. El recorrido entero (publicar en Usenet, copiar y verificar en la cuenta central)
+se probó además contra el coordinador real en local.
+**Pendiente:** probarlo con 1Fichier de verdad; el interruptor en Ajustes; que las copias cuenten para la cuota
+diaria y que la pausa y el horario actúen a mitad de una copia (hoy, entre copia y copia); que un worker con
+cuenta de subida también copie cuando no tenga otro trabajo.

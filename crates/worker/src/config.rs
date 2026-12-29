@@ -128,6 +128,9 @@ pub struct CoordinatorSettings {
     pub worker_id: Option<String>,
     /// Explicit consent recorded when joining (timestamp).
     pub consent_at: Option<i64>,
+    /// Opt-in: also copy Usenet files to 1Fichier (off by default).
+    #[serde(default)]
+    pub copy_to_1fichier: bool,
 }
 
 /// Checker profile selection. `None` uses the legacy role=checker profile;

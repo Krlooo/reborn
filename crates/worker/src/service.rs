@@ -984,6 +984,7 @@ impl LocalService {
         ctx.status = Arc::clone(&old.status);
         ctx.telegram = Arc::clone(&old.telegram);
         ctx.hoster_ban = Arc::clone(&old.hoster_ban);
+        ctx.onefichier_pace = Arc::clone(&old.onefichier_pace);
         ctx.browser = Arc::clone(&old.browser);
         ctx.scheduler.lock().await.policy = ctx.config.schedule.clone();
         // a new nick is shared with the coordinator on the next contact
@@ -1028,6 +1029,8 @@ impl LocalService {
             source_usenet,
             destination,
             joined,
+            copy: ctx.config.coordinator.copy_to_1fichier,
+            no_upload_account: ctx.config.active_profile().is_none(),
         })
     }
 
@@ -1478,11 +1481,17 @@ struct Readiness {
     source_usenet: bool,
     destination: bool,
     joined: bool,
+    /// The worker opted in to copying Usenet files to 1Fichier.
+    copy: bool,
+    /// No Usenet upload account: the copy loop is the only worker mode.
+    no_upload_account: bool,
 }
 
 impl Readiness {
     fn complete(&self) -> bool {
-        self.source && self.destination && self.joined
+        self.joined
+            && ((self.source && self.destination)
+                || (self.copy && self.source_usenet && self.no_upload_account))
     }
 }
 

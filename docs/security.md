@@ -10,7 +10,7 @@
 | Lease token | worker caducado publicando/completando | fencing: assignment + hash del token + estado activo + no caducado, en la misma transacción |
 | Panel admin | fuerza bruta, CSRF, XSS | 5 intentos/15 min por IP, cookie HttpOnly SameSite=Strict, cabecera CSRF obligatoria en escrituras, React escapa la salida, CSP estricta |
 | Interfaz web del worker | acceso por red, fuerza bruta, CSRF y DNS rebinding | loopback por defecto, contraseña obligatoria fuera de loopback, sesiones con caducidad, validación de `Host` y `Origin`, y cabecera CSRF para todos los POST |
-| Worker | coordinador malicioso | el protocolo sólo transporta enlaces y límites recomendados (sólo pueden bajar los locales); no hay comandos, rutas ni credenciales; consentimiento explícito y abandono en cualquier momento |
+| Worker | coordinador malicioso | el protocolo sólo transporta enlaces, límites recomendados (sólo pueden bajar los locales) y, con la copia a 1Fichier activada, NZB; no hay comandos, rutas ni credenciales; consentimiento explícito y abandono en cualquier momento |
 | Red interna del usuario | SSRF mediante URLs de terceros | validación de esquema, credenciales en URL, IPs privadas/loopback/link-local/CGNAT/mapeadas, resolución DNS filtrada, cada redirección revalidada, sin HTTPS→HTTP |
 | NNTP | inyección de cabeceras | validación de From/Subject/Newsgroups/Message-ID (sin CR/LF/NUL ni controles), nombres yEnc validados |
 | NZB/XML de terceros | XXE, entidades, tamaño | sin DTD interna, sólo entidades predefinidas, límites de tamaño y de número de archivos/segmentos |
@@ -115,6 +115,10 @@ regresión:
   nombres de equipo, ids, enlaces ni cuentas. El apodo lo elige cada uno y
   puede no ponerlo. Cualquiera puede usar el mismo apodo que otro (no es una
   identidad verificada). El administrador lo apaga en Ajustes.
+- Con la copia a 1Fichier activada (D51, apagada por defecto), el coordinador
+  elige qué archivos de Usenet publica el worker en 1Fichier, siempre como
+  invitado y desde la IP del usuario. Los archivos solo se envían a servidores
+  de `1fichier.com`.
 - El manifiesto privado contiene los nombres originales: debe protegerse.
 - El coordinador no implementa TLS propio: debe ir detrás de un proxy HTTPS.
 - Ver casos de duplicado residuales en docs/architecture.md.

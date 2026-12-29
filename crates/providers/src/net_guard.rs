@@ -316,6 +316,21 @@ pub fn guarded_client(
     build_guarded_client(policy, user_agent, tls)
 }
 
+/// Like [`guarded_client`], for uploads of up to `longest`: the server only
+/// answers after the whole body. HTTP/1.1 and no redirects.
+pub fn guarded_upload_client(
+    policy: NetPolicy,
+    user_agent: &str,
+    longest: std::time::Duration,
+) -> Result<reqwest::Client, ClientBuildError> {
+    let tls = reborn_core::tls::client_config(None).expect("TLS config");
+    let builder = guarded_builder(policy, user_agent, tls, None)?
+        .redirect(reqwest::redirect::Policy::none())
+        .read_timeout(longest)
+        .http1_only();
+    Ok(builder.build()?)
+}
+
 /// Like [`guarded_client`], with an optional explicit outbound [`ProxyConfig`].
 pub fn guarded_client_with_proxy(
     policy: NetPolicy,

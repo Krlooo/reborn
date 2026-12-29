@@ -17,5 +17,6 @@ pub mod coordinator_mock;
 pub mod http_origin;
 pub mod metadata_mock;
 pub mod nntp_server;
+pub mod onefichier_mock;
 pub mod shaper;
 pub mod synthetic;

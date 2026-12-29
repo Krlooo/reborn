@@ -3,11 +3,16 @@
 //! What the coordinator can and cannot do (by construction of the protocol):
 //! * it sends links and *recommended* limits; the worker applies
 //!   `min(local, recommended)`, so a coordinator can only lower limits;
+//! * only if the user turned copies on, it sends NZBs whose files the worker
+//!   uploads to 1Fichier, and nowhere else (see [`crate::copy`]);
 //! * it never receives AllDebrid/Usenet credentials, download URLs or local
 //!   paths, and has no way to make the worker run commands or read files;
 //! * joining requires the user's explicit consent and can be undone at any
 //!   time ([`leave`]).
 
+use crate::copy::CopyRunner;
+use crate::nzb_source::{DEFAULT_PIPELINE, NzbFetch};
+use crate::onefichier::OneFichier;
 use crate::runner::{JobResult, RunObserver, WorkerContext, WorkerError};
 use crate::schedule::Availability;
 use crate::secrets::names;
@@ -165,6 +170,84 @@ impl CoordinatorClient {
         self.post::<_, serde_json::Value>("replica/report", req, true)
             .await
             .map(|_| ())
+    }
+
+    // ───── Copy (Usenet -> 1Fichier) ─────
+
+    pub(crate) async fn copy_claim(&self) -> Result<crate::copy::CopyClaimResponse, CoordError> {
+        self.post("copy/claim", &serde_json::json!({}), true)
+            .await?
+            .ok_or_else(|| CoordError::Http("no copy claim response".into()))
+    }
+
+    pub(crate) async fn copy_nzb(
+        &self,
+        task_id: i64,
+        lease_token: &str,
+    ) -> Result<Vec<u8>, CoordError> {
+        let r = self
+            .http
+            .get(format!("{}/api/v1/worker/copy/{task_id}/nzb", self.base()))
+            .bearer_auth(self.token.expose())
+            .header("x-lease-token", lease_token)
+            .timeout(Duration::from_secs(60))
+            .send()
+            .await
+            .map_err(|e| CoordError::Http(reborn_core::redact(&e.without_url().to_string())))?;
+        match r.status().as_u16() {
+            200 => r
+                .bytes()
+                .await
+                .map(|b| b.to_vec())
+                .map_err(|_| CoordError::Http("invalid copy nzb".into())),
+            401 | 403 => Err(CoordError::Unauthorized),
+            409 => Err(CoordError::Http("lease_lost".into())),
+            s => Err(CoordError::Http(format!("HTTP {s}"))),
+        }
+    }
+
+    pub(crate) async fn copy_renew(
+        &self,
+        task_id: i64,
+        lease_token: &str,
+    ) -> Result<i64, CoordError> {
+        let v: serde_json::Value = self
+            .post(
+                &format!("copy/{task_id}/renew"),
+                &serde_json::json!({ "lease_token": lease_token }),
+                true,
+            )
+            .await?
+            .ok_or_else(|| CoordError::Http("no renew response".into()))?;
+        v["lease_expires_at"]
+            .as_i64()
+            .ok_or_else(|| CoordError::Http("no lease_expires_at".into()))
+    }
+
+    pub(crate) async fn copy_report(
+        &self,
+        task_id: i64,
+        body: &serde_json::Value,
+    ) -> Result<(), CoordError> {
+        self.post::<_, serde_json::Value>(&format!("copy/{task_id}/report"), body, true)
+            .await
+            .map(|_| ())
+    }
+
+    pub(crate) async fn copy_fail(
+        &self,
+        task_id: i64,
+        lease_token: &str,
+        error: &str,
+        release: bool,
+    ) -> Result<(), CoordError> {
+        self.post::<_, serde_json::Value>(
+            &format!("copy/{task_id}/fail"),
+            &serde_json::json!({ "lease_token": lease_token, "error": error, "release": release }),
+            true,
+        )
+        .await
+        .map(|_| ())
     }
 
     pub async fn overview(&self) -> Result<proto::NetworkOverview, CoordError> {
@@ -1103,6 +1186,33 @@ const DELIVERY_LIMIT: Duration = Duration::from_secs(2 * 60);
 /// (AllDebrid unlocks expire).
 const MAX_PREFETCH_AGE: Duration = Duration::from_secs(10 * 60);
 
+/// Copies Usenet files to 1Fichier, if the user turned it on and there is an
+/// account to download from.
+fn copy_runner(ctx: &WorkerContext, client: &Arc<CoordinatorClient>) -> Option<CopyRunner> {
+    if !ctx.config.coordinator.copy_to_1fichier {
+        return None;
+    }
+    let (nntp, fallbacks) = ctx.download_nntp().ok()?;
+    let (limits, pace) = (Arc::clone(&ctx.limits), Arc::clone(&ctx.onefichier_pace));
+    let mut onefichier = OneFichier::new(ctx.overrides.policy, limits, pace).ok()?;
+    if let Some(base) = &ctx.overrides.onefichier_api_base {
+        onefichier = onefichier.with_base(base);
+    }
+    Some(CopyRunner {
+        client: Arc::clone(client),
+        nntp,
+        fallbacks,
+        fetch: NzbFetch {
+            connections: ctx.job_connections(ctx.source_profile().ok()?),
+            pipeline: DEFAULT_PIPELINE,
+            split: None,
+        },
+        onefichier,
+        renew_every: Duration::from_secs(60),
+        second: Duration::from_secs(1),
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_inner(
     ctx: Arc<WorkerContext>,
@@ -1117,6 +1227,7 @@ async fn run_inner(
 ) -> Result<LoopExit, WorkerError> {
     let to_err = |e: CoordError| WorkerError::Other(e.to_string());
     let can_upload = ctx.config.active_profile().is_some();
+    let copy_runner = copy_runner(&ctx, &client);
     let mut prev_tail = None;
     let mut jobs_run = 0u64;
     loop {
@@ -1176,6 +1287,25 @@ async fn run_inner(
             continue;
         }
         if !can_upload {
+            if let Some(runner) = &copy_runner
+                && !runner.onefichier.paused()
+                && ctx.availability().await.is_available()
+                && !updates.is_ready()
+            {
+                let _turn = tokio::select! {
+                    turn = async {
+                        (ctx.job_slots.acquire().await, ctx.replica.begin_transfer().await)
+                    } => turn,
+                    _ = stop.cancelled() => continue,
+                };
+                match runner.run_once(&stop).await {
+                    Ok(true) => continue,
+                    Ok(false) => {}
+                    Err(e) if e.is_account_problem() => return Err(e),
+                    // Parked below, like any other wait: an update may restart.
+                    Err(e) => tracing::warn!(error = %e, "copy to 1Fichier not finished"),
+                }
+            }
             // Keep the replica loop available without leasing any upload jobs.
             let _ = client
                 .status(

@@ -1,19 +1,25 @@
 //! On-demand PAR2 repair for the files of an imported NZB.
 
-use crate::nzb_source::{NzbByteSource, NzbFetch, repair_disk_error, stage_for_repair};
+use crate::nzb_source::{
+    NzbByteSource, NzbFetch, map_nntp_error, repair_disk_error, stage_for_repair,
+};
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures::stream::{self, BoxStream, StreamExt};
-use reborn_nntp::NntpConfig;
+use reborn_nntp::{NntpConfig, NntpError, availability};
 use reborn_nzb::{NzbFile, published_file_name};
 use reborn_par2::repair_packets::{RecoverySet, read_recovery_sets};
 use reborn_providers::{ByteSource, LocalFileSource, OpenedStream, SourceError, Validators};
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 use tempfile::TempDir;
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
+
+/// Seconds before each time a fallback account is asked for articles.
+const FALLBACK_TRIES: [u32; 3] = [0, 1, 5];
 
 const MAX_STAGED_DATA_BYTES: u64 = 128 * 1024 * 1024 * 1024;
 const MAX_STAGED_PARITY_BYTES: u64 = 8 * 1024 * 1024 * 1024;
@@ -100,6 +106,66 @@ impl NzbRepair {
             }
             Err(error) => Err(error),
         }
+    }
+
+    /// Opens a file for a reader that cannot wait half way through, like an
+    /// open upload: every article is looked up first (`STAT`), and a file
+    /// that misses some on all the accounts is rebuilt before this returns
+    /// (the last value: whether it was). A fallback that does not answer may
+    /// have them, so it is asked again, but not forever: it may never answer.
+    pub(crate) async fn open_complete(
+        &self,
+        index: usize,
+        fetch: NzbFetch,
+        second: Duration,
+    ) -> Result<(Arc<dyn ByteSource>, u64, bool), SourceError> {
+        let file = self.files.get(index).ok_or(SourceError::Changed)?;
+        let mut missing: Vec<String> = file.segments.iter().map(|s| s.message_id.clone()).collect();
+        let accounts = std::iter::once(&self.config).chain(&self.fallbacks);
+        for (i, account) in accounts.enumerate() {
+            // Other accounts may allow fewer connections than the main one.
+            let connections = if i == 0 {
+                fetch.connections
+            } else {
+                fetch.connections.min(4)
+            };
+            for wait in FALLBACK_TRIES {
+                tokio::time::sleep(second * wait).await;
+                let e = match availability::stat_all(account, &missing, connections).await {
+                    Ok(found) => {
+                        let mut found = found.into_iter();
+                        missing.retain(|_| found.next() != Some(true));
+                        break;
+                    }
+                    // Not a word about the file: like any other failure to connect.
+                    Err(e @ (NntpError::Tls(_) | NntpError::InsecurePlaintext)) => {
+                        SourceError::Network(e.to_string())
+                    }
+                    Err(e) => map_nntp_error(e),
+                };
+                if i == 0 {
+                    return Err(e);
+                }
+                tracing::warn!(host = %account.host, error = %e, "fallback account not checked");
+                if !e.is_transient() {
+                    break;
+                }
+            }
+        }
+        if missing.is_empty() {
+            let (config, fallbacks) = (self.config.clone(), self.fallbacks.clone());
+            let (source, size, _) =
+                NzbByteSource::inspect_with_fallbacks(config, fallbacks, file.clone()).await?;
+            return Ok((Arc::new(source.with_fetch(fetch)), size, false));
+        }
+        let name = published_file_name(&file.subject);
+        let missing = format!("{} articles missing", missing.len());
+        let repaired = self.recover(index, name, None, &fetch, &missing).await;
+        // Nothing about a repair is worth repeating at once: it may have
+        // downloaded the whole release.
+        let repaired = repaired.map_err(|e| SourceError::Gone(e.to_string()))?;
+        let size = repaired.size;
+        Ok((Arc::new(repaired), size, true))
     }
 
     async fn recover(

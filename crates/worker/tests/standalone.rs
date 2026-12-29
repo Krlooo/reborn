@@ -87,6 +87,7 @@ async fn env_with_secrets(
         alldebrid_base_url: Some(ad.base_url()),
         telegram: None,
         ip_check_url: None,
+        onefichier_api_base: None,
         policy: NetPolicy::LOCAL_TESTING,
         retry_base: Duration::from_millis(10),
         schedule_tick: Duration::from_millis(50),
@@ -658,6 +659,176 @@ async fn coordinated_worker_leaves_jobs_queued_when_upload_accounts_are_disabled
     assert_eq!(overview.jobs_active, 0);
     stop.cancel();
     task.await.unwrap().unwrap();
+}
+
+/// A joined worker that can only download from Usenet, with one file to copy
+/// to 1Fichier waiting in the queue.
+struct CopyLoop {
+    coordinator: reborn_testkit::coordinator_mock::CoordinatorMock,
+    onefichier: reborn_testkit::onefichier_mock::OneFichierMock,
+    parked: Arc<std::sync::atomic::AtomicBool>,
+    stop: tokio_util::sync::CancellationToken,
+    task: tokio::task::JoinHandle<Result<reborn_worker::coordinated::LoopExit, WorkerError>>,
+    _dir: tempfile::TempDir,
+    _nntp: MockNntp,
+}
+
+impl CopyLoop {
+    /// Starts the loop after `prepare` changed the worker or 1Fichier.
+    async fn start(
+        prepare: impl FnOnce(&mut Env, &reborn_testkit::onefichier_mock::OneFichierMock),
+    ) -> Self {
+        use reborn_nntp::{Article, NntpConnection};
+        use reborn_worker::coordinated::*;
+
+        let coordinator = reborn_testkit::coordinator_mock::CoordinatorMock::start().await;
+        let onefichier = reborn_testkit::onefichier_mock::OneFichierMock::start().await;
+        coordinator.enable_copy();
+        let mut e = env(Default::default()).await;
+
+        let data = synthetic::bytes(51, 0, 9_000);
+        let mut body = Vec::new();
+        let header = reborn_yenc::PartHeader {
+            name: "film.mkv",
+            part: 1,
+            total: 1,
+            file_size: data.len() as u64,
+            offset: 0,
+            file_crc32: None,
+            line_len: 128,
+        };
+        reborn_yenc::encode_part(&data, &header, &mut body).unwrap();
+        let groups = vec!["alt.binaries.test".to_owned()];
+        let segment = reborn_nzb::Segment {
+            number: 1,
+            bytes: body.len() as u64,
+            message_id: "film@mock.example".into(),
+        };
+        let nntp = e.ctx.nntp_config(e.ctx.profile().unwrap()).unwrap();
+        let mut posting = NntpConnection::connect(&nntp).await.unwrap();
+        let article = Article::new("p@mock.example", &groups, "x", &segment.message_id, body);
+        posting.post(&article.unwrap()).await.unwrap();
+        posting.quit().await;
+        let nzb = Nzb {
+            files: vec![reborn_nzb::NzbFile {
+                poster: "p@mock.example".into(),
+                date: 1,
+                subject: "\"film.mkv\" yEnc (1/1)".into(),
+                groups,
+                segments: vec![segment],
+            }],
+            ..Default::default()
+        };
+        let sha256 = data_encoding::HEXLOWER.encode(&<sha2::Sha256 as sha2::Digest>::digest(&data));
+        coordinator.enqueue_copy("n", &nzb.to_xml().unwrap(), "film.mkv", 9_000, &sha256);
+
+        add_download_account(&mut e);
+        e.ctx.config.usenet_profiles[0].enabled = false;
+        e.ctx.config.coordinator.copy_to_1fichier = true;
+        e.ctx.overrides.onefichier_api_base = Some(onefichier.api_base());
+        prepare(&mut e, &onefichier);
+        let (_, token) = coordinator.register_worker("copier");
+        let client = CoordinatorClient::new(&coordinator.url, Secret::new(token)).unwrap();
+        let parked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop = tokio_util::sync::CancellationToken::new();
+        let running = run_loop_with_updates(
+            Arc::new(e.ctx),
+            Arc::new(client),
+            stop.clone(),
+            LoopTiming {
+                idle_poll: Duration::from_millis(50),
+                ..Default::default()
+            },
+            None,
+            UpdateHooks {
+                parked: Some(parked.clone()),
+                ..Default::default()
+            },
+        );
+        let task = tokio::spawn(running);
+        Self {
+            coordinator,
+            onefichier,
+            parked,
+            stop,
+            task,
+            _dir: e._dir,
+            _nntp: e.nntp,
+        }
+    }
+
+    async fn until(&self, what: &str, done: impl Fn(&Self) -> bool) {
+        let waiting = async {
+            while !done(self) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        let waited = tokio::time::timeout(Duration::from_secs(10), waiting).await;
+        waited.unwrap_or_else(|_| panic!("never happened: {what}"));
+    }
+
+    fn parked(&self) -> bool {
+        self.parked.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    async fn end(self) {
+        self.stop.cancel();
+        self.task.await.unwrap().unwrap();
+    }
+}
+
+/// The updater restarts a parked worker: never in the middle of a copy, but
+/// always once there is none.
+#[tokio::test]
+async fn a_download_only_worker_copies_and_then_parks() {
+    let l = CopyLoop::start(|_, _| ()).await;
+    l.until("an upload", |l| l.onefichier.uploads_started() == 1)
+        .await;
+    assert!(!l.parked(), "parked in the middle of a copy");
+    l.until("a report", |l| l.coordinator.copy_reports().len() == 1)
+        .await;
+    l.until("parked", CopyLoop::parked).await;
+    l.end().await;
+}
+
+#[tokio::test]
+async fn trouble_with_1fichier_parks_the_worker_and_takes_no_more_copies() {
+    use reborn_testkit::onefichier_mock::OneFichierMock;
+    for trouble in [OneFichierMock::lock_ip, OneFichierMock::fail_uploads] {
+        let l = CopyLoop::start(|_, onefichier| trouble(onefichier, true)).await;
+        l.until("a failure", |l| l.coordinator.copy_fails().len() == 1)
+            .await;
+        l.until("parked", CopyLoop::parked).await;
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let claims = l.coordinator.copy_claims();
+        assert_eq!(claims, 1, "asked for work it cannot do");
+        l.end().await;
+    }
+}
+
+/// As with any other job: the user has to know, and nothing is retried.
+#[tokio::test]
+async fn a_rejected_usenet_login_stops_the_copies() {
+    let l = CopyLoop::start(|e, _| {
+        let password = names::usenet_password("reader");
+        e.ctx.secrets.set(&password, &Secret::new("wrong")).unwrap();
+    })
+    .await;
+    let ended = tokio::time::timeout(Duration::from_secs(10), l.task).await;
+    let ended = ended.expect("the loop goes on").unwrap();
+    assert!(ended.is_err_and(|e| e.is_account_problem()));
+    let fails = l.coordinator.copy_fails();
+    assert_eq!(fails.len(), 1);
+    assert!(fails[0].2, "the task is not to blame: {fails:?}");
+}
+
+#[tokio::test]
+async fn nothing_is_copied_unless_the_user_turns_it_on() {
+    let l = CopyLoop::start(|e, _| e.ctx.config.coordinator.copy_to_1fichier = false).await;
+    l.until("parked", CopyLoop::parked).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(l.coordinator.copy_claims(), 0);
+    l.end().await;
 }
 
 #[tokio::test]
