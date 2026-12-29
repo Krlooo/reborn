@@ -4,13 +4,17 @@
 
 use crate::config::write_private;
 use crate::coordinated::{CoordError, CoordinatorClient};
+use crate::local_remote::VIDEO_EXTENSIONS;
 use crate::nzb_repair::NzbRepair;
 use crate::nzb_source::NzbFetch;
 use crate::onefichier::{OneFichier, UploadError, Uploaded};
 use crate::runner::WorkerError;
+use futures::TryStreamExt;
 use reborn_core::ids::random_name_id;
 use reborn_nntp::NntpConfig;
 use reborn_nzb::{Nzb, published_file_name};
+use reborn_providers::{ByteSource, OpenedStream, SourceError};
+use reborn_rar::{Archive, RarError, SetKind, Volume, group_volumes, is_volume_name};
 use reborn_transfer::TransferControl;
 use reborn_transfer::naming::choose_publish_name;
 use serde::{Deserialize, Serialize};
@@ -96,6 +100,9 @@ const KEEP_SECS: i64 = 24 * 3600;
 /// Longest that a 404 may only mean that the coordinator restarts.
 const RESTART_SECS: i64 = 30 * 60;
 
+/// Answers to a size or a name that the coordinator cannot take.
+const REFUSED: [&str; 3] = ["HTTP 400", "HTTP 413", "HTTP 422"];
+
 /// The task is not ours any more, or this worker is not accepted. Any other
 /// HTTP answer is worth another try, also a 404: a proxy gives it while the
 /// coordinator restarts.
@@ -155,6 +162,96 @@ impl Finished {
             tracing::warn!(error = %e, "the link of the copy is only in memory");
         }
     }
+}
+
+/// What a copy uploads.
+struct Found {
+    source: Arc<dyn ByteSource>,
+    size: u64,
+    /// It had to be rebuilt, which is not to be done many times.
+    repaired: bool,
+    /// Its name when it is inside volumes.
+    name: Option<String>,
+}
+
+impl From<RarError> for UploadError {
+    fn from(e: RarError) -> Self {
+        match e {
+            RarError::Source(e) => e.into(),
+            e => UploadError::Task(e.to_string()),
+        }
+    }
+}
+
+/// Ranges from here on are the film; shorter ones, the headers of the archive.
+const LONG_RANGE: u64 = 1024 * 1024;
+/// Read at most after the film in a volume. There is usually less, and once at
+/// the end its connections close before those of the next volume open.
+const MAX_REST: usize = 16 * 1024 * 1024;
+
+/// A volume whose long ranges are read with all the connections: a range of an
+/// NZB comes one article at a time, some 1 MB/s.
+struct InParallel(Arc<dyn ByteSource>);
+
+#[async_trait::async_trait]
+impl ByteSource for InParallel {
+    async fn open(&self, offset: u64) -> Result<OpenedStream, SourceError> {
+        self.0.open(offset).await
+    }
+
+    async fn open_range(&self, start: u64, end: u64) -> Result<OpenedStream, SourceError> {
+        if end.saturating_sub(start) < LONG_RANGE {
+            return self.0.open_range(start, end).await;
+        }
+        let mut opened = self.0.open(start).await?;
+        let left = end.saturating_sub(opened.start_offset);
+        let state = (opened.stream, left);
+        opened.stream = Box::pin(futures::stream::try_unfold(
+            state,
+            |(mut stream, left)| async move {
+                if left == 0 {
+                    return Ok(None);
+                }
+                let Some(mut chunk) = stream.try_next().await? else {
+                    return Ok(None);
+                };
+                chunk.truncate(usize::try_from(left).unwrap_or(usize::MAX));
+                let left = left - chunk.len() as u64;
+                let mut spare = if left == 0 { MAX_REST } else { 0 };
+                while spare > 0
+                    && let Ok(Some(rest)) = stream.try_next().await
+                {
+                    spare = spare.saturating_sub(rest.len());
+                }
+                Ok(Some((chunk, (stream, left))))
+            },
+        ));
+        Ok(opened)
+    }
+}
+
+fn is_video(name: &str) -> bool {
+    name.rsplit_once('.')
+        .is_some_and(|(_, ext)| VIDEO_EXTENSIONS.contains(&&*ext.to_ascii_lowercase()))
+}
+
+/// The video that is over two thirds of `whole`, all that the NZB has for its
+/// title. Any less may be one of two parts of the film.
+fn main_video(
+    archive: Archive,
+    whole: u64,
+) -> Result<(Arc<dyn ByteSource>, u64, String), UploadError> {
+    let members = archive.members.iter().enumerate();
+    let video = members
+        .filter(|(_, m)| {
+            is_video(m.file_name()) && m.size.saturating_mul(3) > whole.saturating_mul(2)
+        })
+        .max_by_key(|(_, m)| m.size);
+    let (i, member) = video.ok_or_else(|| {
+        UploadError::Task("the volumes do not have one main video of that title".into())
+    })?;
+    let (size, name) = (member.size, member.file_name().to_string());
+    Ok((Arc::new(archive.source(i)?), size, name))
 }
 
 impl CopyRunner {
@@ -349,15 +446,18 @@ impl CopyRunner {
 
     /// Asks whether the file still has to be uploaded. It may have been
     /// repaired by now, so an outage of a moment does not throw it away.
-    async fn ask_first(&self, a: &CopyAssignment, size: u64) -> Result<(), UploadError> {
+    async fn ask_first(&self, a: &CopyAssignment, file: &Found) -> Result<(), UploadError> {
+        let file = Some((file.size, file.name.as_deref()));
         let mut last = String::new();
         for wait in TRIES {
             tokio::time::sleep(self.second * wait).await;
-            let told = self
-                .client
-                .copy_renew(a.task_id, &a.lease_token, Some(size));
+            let told = self.client.copy_renew(a.task_id, &a.lease_token, file);
             let Err(e) = told.await else { return Ok(()) };
             last = e.to_string();
+            // It will never take this size or name: not a fault of the worker.
+            if matches!(&e, CoordError::Http(m) if REFUSED.contains(&&**m)) {
+                return Err(UploadError::Task(format!("size or name refused: {last}")));
+            }
             if lost(&e) {
                 break;
             }
@@ -365,6 +465,66 @@ impl CopyRunner {
         Err(UploadError::Worker(format!(
             "not to be uploaded now: {last}"
         )))
+    }
+
+    /// The file of the task. Of an imported NZB it may be inside volumes,
+    /// which are read as the upload goes on, without extracting them to disk.
+    async fn open(&self, a: &CopyAssignment, repair: &NzbRepair) -> Result<Found, UploadError> {
+        let names = repair.files().iter();
+        let names: Vec<_> = names
+            .map(|f| published_file_name(&f.subject).to_string())
+            .enumerate()
+            .collect();
+        let of_task = |i: &usize| names[*i].1 == a.publish_name;
+        let set = if a.sha256.is_none() && is_volume_name(&a.publish_name) {
+            let mut sets = group_volumes(&names).into_iter();
+            sets.find(|set| set.volumes.iter().any(of_task))
+        } else {
+            None
+        };
+        if set.as_ref().is_some_and(|set| !set.complete) {
+            return Err(UploadError::Task(RarError::MissingVolume.to_string()));
+        }
+        let indices = match &set {
+            Some(set) => set.volumes.clone(),
+            // One piece of an archive that cannot be read here is no film.
+            None if a.sha256.is_none() && !is_video(&a.publish_name) => {
+                return Err(UploadError::Task("not a video nor a set of volumes".into()));
+            }
+            None => (0..names.len()).find(of_task).into_iter().collect(),
+        };
+        if indices.is_empty() {
+            return Err(UploadError::Task("the file is not in the nzb".into()));
+        }
+        let (mut opened, repaired) = repair
+            .open_complete(&indices, self.fetch.clone(), self.second)
+            .await?;
+        let Some(set) = set else {
+            let (source, size) = opened.remove(0);
+            return Ok(Found {
+                source,
+                size,
+                repaired,
+                name: None,
+            });
+        };
+        // Plain pieces do not tell how many they are: only the last is smaller.
+        let (first, last) = (opened.first(), opened.last());
+        if set.kind == SetKind::Split && last.map(|v| v.1) >= first.map(|v| v.1) {
+            return Err(UploadError::Task(RarError::MissingVolume.to_string()));
+        }
+        let volumes = opened.into_iter();
+        let volumes = volumes.map(|(s, size)| Volume::new(Arc::new(InParallel(s)), size));
+        let archive = Archive::open(set.kind, volumes.collect(), None, &set.name).await;
+        let video = archive.map_err(UploadError::from);
+        let video = video.and_then(|archive| main_video(archive, a.size));
+        let (source, size, name) = video.map_err(|e| if repaired { e.spent() } else { e })?;
+        Ok(Found {
+            source,
+            size,
+            repaired,
+            name: Some(name),
+        })
     }
 
     async fn run_assignment(
@@ -375,26 +535,22 @@ impl CopyRunner {
         let xml = self.nzb(a).await?;
         let nzb = Nzb::parse(&xml).map_err(|e| UploadError::Task(format!("bad nzb: {e}")))?;
         let repair = NzbRepair::new(self.nntp.clone(), self.fallbacks.clone(), nzb.files);
-        let index = repair
-            .files()
-            .iter()
-            .position(|f| published_file_name(&f.subject) == a.publish_name)
-            .ok_or_else(|| UploadError::Task("the file is not in the nzb".into()))?;
-        let (source, size, repaired) = repair
-            .open_complete(index, self.fetch.clone(), self.second)
-            .await?;
+        let file = self.open(a, &repair).await?;
+        let size = file.size;
         if a.sha256.is_some() && size != a.size {
             return Err(UploadError::Task(format!("size {size}, not {}", a.size)));
         }
         // The task ends here, before anything is uploaded, when 1Fichier
         // already has that file: of an imported NZB only now is it known.
-        self.ask_first(a, size).await?;
-        let name = choose_publish_name(&a.publish_name, &random_name_id(), 0, 1);
+        let spent = |e: UploadError| if file.repaired { e.spent() } else { e };
+        self.ask_first(a, &file).await.map_err(spent)?;
+        let name = file.name.as_deref().unwrap_or(&a.publish_name);
+        let name = choose_publish_name(name, &random_name_id(), 0, 1);
         let end = self
             .onefichier
-            .send(&*source, size, a.sha256.as_deref(), &name)
+            .send(&*file.source, size, a.sha256.as_deref(), &name)
             .await
-            .map_err(|e| if repaired { e.spent() } else { e })?;
+            .map_err(spent)?;
         let finished = Finished {
             task_id: a.task_id,
             lease_token: a.lease_token.clone(),
@@ -470,5 +626,63 @@ impl CopyRunner {
             tracing::warn!(task = f.task_id, error = %e, "copy not reported");
         }
         Err(UploadError::Worker("the link could not be reported".into()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bytes::Bytes;
+    use futures::{StreamExt, stream};
+    use std::sync::Mutex;
+
+    /// Writes down how it is read, and `end` when it is read whole: what comes
+    /// after that is damaged.
+    struct Volume(Bytes, Arc<Mutex<Vec<&'static str>>>);
+
+    impl Volume {
+        fn from(&self, start: u64, how: &'static str) -> OpenedStream {
+            self.1.lock().unwrap().push(how);
+            let log = Arc::clone(&self.1);
+            let chunks: Vec<_> = self
+                .0
+                .slice(start as usize..)
+                .chunks(700_000)
+                .map(Bytes::copy_from_slice)
+                .collect();
+            let end = stream::poll_fn(move |_| {
+                log.lock().unwrap().push("end");
+                std::task::Poll::Ready(Some(Err(SourceError::Changed)))
+            });
+            OpenedStream {
+                stream: stream::iter(chunks).map(Ok).chain(end).boxed(),
+                start_offset: start,
+                validators: Default::default(),
+                range_supported: true,
+                name_hints: Default::default(),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ByteSource for Volume {
+        async fn open(&self, start: u64) -> Result<OpenedStream, SourceError> {
+            Ok(self.from(start, "parallel"))
+        }
+        async fn open_range(&self, start: u64, _: u64) -> Result<OpenedStream, SourceError> {
+            Ok(self.from(start, "one by one"))
+        }
+    }
+
+    #[tokio::test]
+    async fn the_film_in_a_volume_is_read_in_parallel_and_the_volume_to_its_end() {
+        let data = Bytes::from(reborn_testkit::synthetic::bytes(1, 0, 3_000_000));
+        let log = Arc::default();
+        let volume = InParallel(Arc::new(Volume(data.clone(), Arc::clone(&log))));
+        volume.open_range(0, 100).await.unwrap();
+        let film = volume.open_range(50, 2_500_000).await.unwrap();
+        let film: Vec<Bytes> = film.stream.try_collect().await.unwrap();
+        assert_eq!(film.concat(), data[50..2_500_000]);
+        assert_eq!(*log.lock().unwrap(), ["one by one", "parallel", "end"]);
     }
 }

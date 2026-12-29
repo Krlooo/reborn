@@ -60,6 +60,7 @@ struct Inner {
     copy_renewals: u32,
     /// Sizes told before each upload, and the one that is already copied.
     copy_sizes: Vec<i64>,
+    copy_names: Vec<String>,
     copy_known: Option<i64>,
     copy_claims: u32,
     /// Requests about a copy task still to answer with 404.
@@ -149,7 +150,10 @@ impl CoordinatorMock {
             .route("/copy/{task_id}/nzb", get(copy_nzb))
             .route("/copy/{task_id}/report", post(copy_report))
             .route("/copy/{task_id}/fail", post(copy_fail))
-            .route("/copy/{task_id}/renew", post(copy_renew))
+            .route(
+                "/copy/{task_id}/renew",
+                post(copy_renew).layer(axum::extract::DefaultBodyLimit::max(1024)),
+            )
             .route("/replica/poll", post(replica_poll))
             .route("/replica/report", post(ok_empty))
             .route("/overview", get(overview))
@@ -788,6 +792,11 @@ impl CoordinatorMock {
         self.state.lock().unwrap().copy_sizes.clone()
     }
 
+    /// Names received of the files that were inside volumes.
+    pub fn copy_names(&self) -> Vec<String> {
+        self.state.lock().unwrap().copy_names.clone()
+    }
+
     /// A file of this size is already on 1Fichier.
     pub fn know_copy(&self, size: i64) {
         self.state.lock().unwrap().copy_known = Some(size);
@@ -966,6 +975,9 @@ async fn copy_renew(
     if s.proxy_404 > 0 {
         s.proxy_404 -= 1;
         return StatusCode::NOT_FOUND.into_response();
+    }
+    if let Some(name) = body["name"].as_str() {
+        s.copy_names.push(name.into());
     }
     if let Some(size) = body["size"].as_i64() {
         s.copy_sizes.push(size);

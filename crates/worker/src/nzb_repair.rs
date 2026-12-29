@@ -11,7 +11,7 @@ use reborn_nntp::{NntpConfig, NntpError, availability};
 use reborn_nzb::{NzbFile, published_file_name};
 use reborn_par2::repair_packets::{RecoverySet, read_recovery_sets};
 use reborn_providers::{ByteSource, LocalFileSource, OpenedStream, SourceError, Validators};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -32,6 +32,8 @@ pub(crate) struct NzbRepair {
     repaired: Mutex<HashMap<usize, RepairedFile>>,
 }
 
+/// A file and its size.
+pub(crate) type Opened = (Arc<dyn ByteSource>, u64);
 type Inspected = (Arc<dyn ByteSource>, u64, String, Option<Bytes>);
 
 impl NzbRepair {
@@ -108,19 +110,23 @@ impl NzbRepair {
         }
     }
 
-    /// Opens a file for a reader that cannot wait half way through, like an
-    /// open upload: every article is looked up first (`STAT`), and a file
-    /// that misses some on all the accounts is rebuilt before this returns
-    /// (the last value: whether it was). A fallback that does not answer may
-    /// have them, so it is asked again, but not forever: it may never answer.
+    /// Opens files, one or all the volumes of a set, for a reader that cannot
+    /// wait half way through, like an open upload: every article is looked up
+    /// first (`STAT`), and a file that misses some on all the accounts is
+    /// rebuilt before this returns (the last value: whether any was). A
+    /// fallback that does not answer may have them, so it is asked again, but
+    /// not forever: it may never answer.
     pub(crate) async fn open_complete(
         &self,
-        index: usize,
+        indices: &[usize],
         fetch: NzbFetch,
         second: Duration,
-    ) -> Result<(Arc<dyn ByteSource>, u64, bool), SourceError> {
-        let file = self.files.get(index).ok_or(SourceError::Changed)?;
-        let mut missing: Vec<String> = file.segments.iter().map(|s| s.message_id.clone()).collect();
+    ) -> Result<(Vec<Opened>, bool), SourceError> {
+        let mut missing: Vec<String> = Vec::new();
+        for &index in indices {
+            let file = self.files.get(index).ok_or(SourceError::Changed)?;
+            missing.extend(file.segments.iter().map(|s| s.message_id.clone()));
+        }
         let accounts = std::iter::once(&self.config).chain(&self.fallbacks);
         for (i, account) in accounts.enumerate() {
             // Other accounts may allow fewer connections than the main one.
@@ -152,20 +158,34 @@ impl NzbRepair {
                 }
             }
         }
-        if missing.is_empty() {
+        let why = format!("{} articles missing", missing.len());
+        let missing: HashSet<String> = missing.into_iter().collect();
+        let broken = |index: usize| {
+            let segments = &self.files[index].segments;
+            segments.iter().any(|s| missing.contains(&s.message_id))
+        };
+        let mut opened: BTreeMap<usize, Opened> = BTreeMap::new();
+        for &index in indices.iter().filter(|i| !broken(**i)) {
+            let file = self.files[index].clone();
             let (config, fallbacks) = (self.config.clone(), self.fallbacks.clone());
             let (source, size, _) =
-                NzbByteSource::inspect_with_fallbacks(config, fallbacks, file.clone()).await?;
-            return Ok((Arc::new(source.with_fetch(fetch)), size, false));
+                NzbByteSource::inspect_with_fallbacks(config, fallbacks, file).await?;
+            let source = source.with_fetch(fetch.clone());
+            opened.insert(index, (Arc::new(source), size));
         }
-        let name = published_file_name(&file.subject);
-        let missing = format!("{} articles missing", missing.len());
-        let repaired = self.recover(index, name, None, &fetch, &missing).await;
-        // Nothing about a repair is worth repeating at once: it may have
-        // downloaded the whole release.
-        let repaired = repaired.map_err(|e| SourceError::Gone(e.to_string()))?;
-        let size = repaired.size;
-        Ok((Arc::new(repaired), size, true))
+        // Last, so that no error of the others wastes a repair.
+        for &index in indices.iter().filter(|i| broken(**i)) {
+            let file = &self.files[index];
+            let name = published_file_name(&file.subject);
+            let repaired = self.recover(index, name, None, &fetch, &why).await;
+            // Nothing about a repair is worth repeating at once: it may have
+            // downloaded the whole release.
+            let repaired = repaired.map_err(|e| SourceError::Gone(e.to_string()))?;
+            let size = repaired.size;
+            opened.insert(index, (Arc::new(repaired), size));
+        }
+        let opened = indices.iter().filter_map(|i| opened.remove(i)).collect();
+        Ok((opened, !missing.is_empty()))
     }
 
     async fn recover(

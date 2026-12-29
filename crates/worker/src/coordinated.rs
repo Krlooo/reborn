@@ -224,12 +224,13 @@ impl CoordinatorClient {
         &self,
         task_id: i64,
         lease_token: &str,
-        size: Option<u64>,
+        file: Option<(u64, Option<&str>)>,
     ) -> Result<i64, CoordError> {
+        let (size, name) = file.unzip();
         let v: serde_json::Value = self
             .post(
                 &format!("copy/{task_id}/renew"),
-                &serde_json::json!({ "lease_token": lease_token, "size": size }),
+                &serde_json::json!({ "lease_token": lease_token, "size": size, "name": name.flatten() }),
                 true,
             )
             .await?
