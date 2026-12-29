@@ -3,6 +3,7 @@
 use crate::nzb_source::{
     NzbByteSource, NzbFetch, map_nntp_error, repair_disk_error, stage_for_repair,
 };
+use crate::repair_dir::RepairDir;
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures::stream::{self, BoxStream, StreamExt};
@@ -14,7 +15,6 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
-use tempfile::TempDir;
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
@@ -212,7 +212,7 @@ impl NzbRepair {
         });
         let mut parity_budget = MAX_STAGED_PARITY_BYTES;
         for (_, indices) in families {
-            let directory = new_workspace()?;
+            let directory = Arc::new(RepairDir::new().map_err(repair_disk_error)?);
             let mut parity_paths = Vec::new();
             for &parity_index in indices {
                 let file = &self.files[parity_index];
@@ -255,7 +255,7 @@ impl NzbRepair {
     async fn repair_set(
         &self,
         set: RecoverySet,
-        directory: Arc<TempDir>,
+        directory: Arc<RepairDir>,
         fetch: &NzbFetch,
         target_index: usize,
         target_position: usize,
@@ -360,7 +360,7 @@ fn repair_error(error: reborn_par2::RepairError) -> SourceError {
 }
 
 async fn read_sets(
-    directory: Arc<TempDir>,
+    directory: Arc<RepairDir>,
     paths: Vec<PathBuf>,
 ) -> Result<Vec<RecoverySet>, SourceError> {
     tokio::task::spawn_blocking(move || {
@@ -375,17 +375,6 @@ async fn read_sets(
             SourceError::Gone("invalid PAR2 packets".into())
         }
     })
-}
-
-fn new_workspace() -> Result<Arc<TempDir>, SourceError> {
-    let mut builder = tempfile::Builder::new();
-    builder.prefix("reborn-par2-");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        builder.permissions(std::fs::Permissions::from_mode(0o700));
-    }
-    builder.tempdir().map(Arc::new).map_err(repair_disk_error)
 }
 
 fn normalized_name(name: &str) -> String {
@@ -417,7 +406,7 @@ fn nzb_size(file: &NzbFile) -> u64 {
 
 #[derive(Clone)]
 struct RepairedFile {
-    directory: Arc<TempDir>,
+    directory: Arc<RepairDir>,
     source: LocalFileSource,
     size: u64,
 }

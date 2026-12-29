@@ -333,6 +333,7 @@ impl WorkerContext {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&paths.data_dir, std::fs::Permissions::from_mode(0o700))?;
         }
+        crate::repair_dir::clean_soon();
         let store = CheckpointStore::open_in_ram(&paths.checkpoint_db());
         reborn_updater::install::on_before_restart(reborn_transfer::checkpoint::flush_all);
         let limits = Arc::new(Limits::new(config.limits.download, config.limits.upload));
