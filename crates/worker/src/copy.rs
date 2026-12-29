@@ -2,17 +2,21 @@
 //! article of the file is there (or rebuilds it with PAR2), uploads it as a
 //! guest and reports the link.
 
+use crate::config::write_private;
 use crate::coordinated::{CoordError, CoordinatorClient};
 use crate::nzb_repair::NzbRepair;
 use crate::nzb_source::NzbFetch;
-use crate::onefichier::{OneFichier, UploadError};
+use crate::onefichier::{OneFichier, UploadError, Uploaded};
 use crate::runner::WorkerError;
 use reborn_core::ids::random_name_id;
 use reborn_nntp::NntpConfig;
 use reborn_nzb::{Nzb, published_file_name};
+use reborn_transfer::TransferControl;
 use reborn_transfer::naming::choose_publish_name;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
@@ -47,6 +51,13 @@ pub struct CopyRunner {
 /// Seconds before each try of a request the task cannot go on without.
 const TRIES: [u32; 5] = [0, 1, 5, 15, 60];
 
+/// Seconds a stopping worker waits for the answer to a whole upload.
+const STOP_WAIT: u32 = 60;
+/// How long an undelivered link is tried. Meanwhile nothing else is copied.
+const KEEP_SECS: i64 = 24 * 3600;
+/// Longest that a 404 may only mean that the coordinator restarts.
+const RESTART_SECS: i64 = 30 * 60;
+
 /// The task is not ours any more, or this worker is not accepted. Any other
 /// HTTP answer is worth another try, also a 404: a proxy gives it while the
 /// coordinator restarts.
@@ -57,54 +68,208 @@ fn lost(e: &CoordError) -> bool {
     }
 }
 
+/// What [`CopyRunner::run`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ran {
+    /// There was no task.
+    Nothing,
+    /// It worked on one without finishing a new copy.
+    Tried,
+    Copied,
+}
+
+/// An uploaded file whose link the coordinator does not have yet.
+#[derive(Serialize, Deserialize)]
+struct Finished {
+    task_id: i64,
+    lease_token: String,
+    size: u64,
+    /// Where 1Fichier tells the link.
+    end: String,
+    uploaded: Option<Uploaded>,
+    at: i64,
+}
+
+impl Finished {
+    /// `Err` when the file is there but cannot be read now.
+    fn load(path: &Path) -> std::io::Result<Option<Self>> {
+        let json = match std::fs::read(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            read => read?,
+        };
+        let finished = serde_json::from_slice(&json).ok();
+        let finished = finished.filter(|f: &Self| f.age() <= KEEP_SECS);
+        if finished.is_none() {
+            tracing::warn!("dropping the link of a copy: too old or damaged");
+            std::fs::remove_file(path)?;
+        }
+        Ok(finished)
+    }
+
+    fn age(&self) -> i64 {
+        jiff::Timestamp::now().as_second() - self.at
+    }
+
+    fn save(&self, path: Option<&Path>) {
+        let Some(path) = path else { return };
+        let json = serde_json::to_vec(self).expect("plain data");
+        if let Err(e) = write_private(path, &json) {
+            tracing::warn!(error = %e, "the link of the copy is only in memory");
+        }
+    }
+}
+
 impl CopyRunner {
-    /// Claims one task and runs it to the end. `Ok(false)` when there is
-    /// none; an error when the caller has to wait before asking again, or
-    /// stop if it is an account problem.
+    /// [`Self::run`] with nobody to pause it and nowhere to keep a link.
     pub async fn run_once(&self, stop: &CancellationToken) -> Result<bool, WorkerError> {
+        let ran = self.run(stop, &TransferControl::new(), None).await?;
+        Ok(ran != Ran::Nothing)
+    }
+
+    /// Tries once to deliver the link left in `keep`. True when nothing is
+    /// left there: until then no other copy may start. It moves no file, so
+    /// it does not wait for the schedule nor for a free slot.
+    pub async fn deliver_kept(&self, stop: &CancellationToken, keep: &Path) -> bool {
+        let finished = match Finished::load(keep) {
+            Ok(Some(finished)) => finished,
+            Ok(None) => return true,
+            Err(e) => {
+                tracing::warn!(error = %e, "the link of a copy cannot be read");
+                return false;
+            }
+        };
+        let deliver = async {
+            // Refused once the lease ends, but the link is still accepted
+            // while nobody else takes the file.
+            let _ = self
+                .client
+                .copy_renew(finished.task_id, &finished.lease_token)
+                .await;
+            self.deliver(finished, Some(keep), &TRIES[..1]).await
+        };
+        tokio::select! {
+            out = deliver => if let Err(e) = out {
+                let error = reborn_core::redact(e.message());
+                tracing::warn!(%error, "finished copy not delivered");
+            },
+            _ = stop.cancelled() => {}
+        }
+        !keep.exists()
+    }
+
+    /// Claims one task and runs it to the end, with nothing left in `keep`
+    /// (see [`Self::deliver_kept`]). An upload cannot be resumed, so a pause
+    /// of `control` gives it back. An error when the caller has to wait
+    /// before asking again, or stop if it is an account problem.
+    pub async fn run(
+        &self,
+        stop: &CancellationToken,
+        control: &TransferControl,
+        keep: Option<&Path>,
+    ) -> Result<Ran, WorkerError> {
         let claim = match self.client.copy_claim().await {
             Ok(claim) => claim,
             // An older coordinator has no copy queue.
-            Err(CoordError::Http(m)) if m == "HTTP 404" => return Ok(false),
+            Err(CoordError::Http(m)) if m == "HTTP 404" => return Ok(Ran::Nothing),
             Err(e) => return Err(WorkerError::Other(e.to_string())),
         };
         let Some(a) = claim.assignment else {
-            return Ok(false);
+            return Ok(Ran::Nothing);
         };
+        self.onefichier.whole.store(false, Ordering::Relaxed);
+        let before = self.sent();
         let out = tokio::select! {
-            out = self.run_assignment(&a) => out,
+            out = self.run_assignment(&a, keep) => out,
             // Not ours any more: there is nobody to tell.
             _ = self.hold_lease(&a) => {
                 return Err(WorkerError::Other("the copy lost its lease".into()));
             }
-            _ = stop.cancelled() => Err(UploadError::Worker("worker stopped".into())),
+            why = self.cut(stop, control, keep) => {
+                if keep.is_some_and(Path::exists) {
+                    return Ok(Ran::Tried);
+                }
+                let sent = serde_json::json!({
+                    "bytes": self.sent() - before,
+                    "secs": self.onefichier.began.lock().unwrap().elapsed().as_secs(),
+                });
+                tracing::info!(task = a.task_id, why, "copy given back");
+                self.fail(&a, why, true, Some(sent)).await;
+                return Ok(Ran::Tried);
+            }
         };
         let Err(e) = out else {
-            return Ok(true);
+            return Ok(Ran::Copied);
         };
         let release = !matches!(e, UploadError::Task(_));
         let message = reborn_core::redact(e.message());
         tracing::warn!(task = a.task_id, release, error = %message, "copy failed");
-        let told = self
-            .client
-            .copy_fail(a.task_id, &a.lease_token, &message, release)
-            .await;
-        if let Err(e) = told {
-            tracing::warn!(task = a.task_id, error = %e, "the coordinator does not know");
+        // A finished upload is still ours to deliver.
+        if !keep.is_some_and(Path::exists) {
+            self.fail(&a, &message, release, None).await;
         }
         match e {
-            UploadError::Task(_) => Ok(true),
+            UploadError::Task(_) => Ok(Ran::Tried),
             UploadError::Worker(_) => Err(WorkerError::Other(message)),
             UploadError::Account(_) => Err(WorkerError::AccountProblem(message)),
         }
     }
 
-    /// Renews the lease while the task runs. Ends when it is lost.
+    fn sent(&self) -> u64 {
+        let progress = &self.onefichier.progress;
+        progress.bytes_uploaded.load(Ordering::Relaxed)
+    }
+
+    async fn fail(
+        &self,
+        a: &CopyAssignment,
+        error: &str,
+        release: bool,
+        paused: Option<serde_json::Value>,
+    ) {
+        let told = self
+            .client
+            .copy_fail(a.task_id, &a.lease_token, error, release, paused)
+            .await;
+        if let Err(e) = told {
+            tracing::warn!(task = a.task_id, error = %e, "the coordinator does not know");
+        }
+    }
+
+    /// Ends when the copy has to be cut, with the reason. One already sent to
+    /// the end costs no more traffic: a pause lets it finish, and a stop
+    /// gives it a moment.
+    async fn cut(
+        &self,
+        stop: &CancellationToken,
+        control: &TransferControl,
+        keep: Option<&Path>,
+    ) -> &'static str {
+        let whole = || self.onefichier.whole.load(Ordering::Relaxed);
+        let paused = async {
+            control.paused().await;
+            if whole() {
+                std::future::pending::<()>().await;
+            }
+        };
+        tokio::select! {
+            _ = paused => "paused",
+            _ = stop.cancelled() => {
+                if whole() && !keep.is_some_and(Path::exists) {
+                    tokio::time::sleep(self.second * STOP_WAIT).await;
+                }
+                "worker stopped"
+            }
+        }
+    }
+
+    /// Renews the lease while the task runs. Ends when it is lost, unless the
+    /// file is already sent: the coordinator accepts a late link.
     async fn hold_lease(&self, a: &CopyAssignment) {
         loop {
             tokio::time::sleep(self.renew_every).await;
             let renewed = self.client.copy_renew(a.task_id, &a.lease_token).await;
-            if renewed.is_err_and(|e| lost(&e)) {
+            let whole = self.onefichier.whole.load(Ordering::Relaxed);
+            if renewed.is_err_and(|e| lost(&e)) && !whole {
                 return;
             }
         }
@@ -129,7 +294,11 @@ impl CopyRunner {
         Err(UploadError::Task(format!("no nzb: {last}")))
     }
 
-    async fn run_assignment(&self, a: &CopyAssignment) -> Result<(), UploadError> {
+    async fn run_assignment(
+        &self,
+        a: &CopyAssignment,
+        keep: Option<&Path>,
+    ) -> Result<(), UploadError> {
         let xml = self.nzb(a).await?;
         let nzb = Nzb::parse(&xml).map_err(|e| UploadError::Task(format!("bad nzb: {e}")))?;
         let repair = NzbRepair::new(self.nntp.clone(), self.fallbacks.clone(), nzb.files);
@@ -145,28 +314,85 @@ impl CopyRunner {
             return Err(UploadError::Task(format!("size {size}, not {}", a.size)));
         }
         let name = choose_publish_name(&a.publish_name, &random_name_id(), 0, 1);
-        let uploaded = self
+        let end = self
             .onefichier
-            .upload_guest(&*source, size, a.sha256.as_deref(), &name)
+            .send(&*source, size, a.sha256.as_deref(), &name)
             .await
             .map_err(|e| if repaired { e.spent() } else { e })?;
+        let finished = Finished {
+            task_id: a.task_id,
+            lease_token: a.lease_token.clone(),
+            size,
+            end: end.into(),
+            uploaded: None,
+            at: jiff::Timestamp::now().as_second(),
+        };
+        let out = self.deliver(finished, keep, &TRIES).await;
+        // Without a copy on disk there is no later.
+        let kept = keep.is_some_and(Path::exists);
+        out.map_err(|e| if kept { e } else { e.spent() })
+    }
+
+    /// Asks for the link of an uploaded file and reports it. `Worker`: it
+    /// stays in `keep` for later; otherwise it is over.
+    async fn deliver(
+        &self,
+        mut f: Finished,
+        keep: Option<&Path>,
+        tries: &[u32],
+    ) -> Result<(), UploadError> {
+        f.save(keep);
+        let out = self.try_deliver(&mut f, keep, tries).await;
+        if !matches!(out, Err(UploadError::Worker(_)))
+            && let Some(path) = keep
+        {
+            let _ = std::fs::remove_file(path);
+        }
+        out
+    }
+
+    async fn try_deliver(
+        &self,
+        f: &mut Finished,
+        keep: Option<&Path>,
+        tries: &[u32],
+    ) -> Result<(), UploadError> {
+        let uploaded = match &f.uploaded {
+            Some(uploaded) => uploaded.clone(),
+            None => {
+                let end = reqwest::Url::parse(&f.end)
+                    .map_err(|_| UploadError::Task("bad saved address".into()))?;
+                let uploaded = self.onefichier.link(&end, f.size).await?;
+                f.uploaded = Some(uploaded.clone());
+                f.save(keep);
+                uploaded
+            }
+        };
         let report = serde_json::json!({
-            "lease_token": a.lease_token,
+            "lease_token": f.lease_token,
             "staging_url": uploaded.download,
             "remove_code": uploaded.remove_code,
-            "size": size,
+            "size": f.size,
             "whirlpool": uploaded.whirlpool,
         });
         // The coordinator takes the same report twice: a finished upload is
         // not repeated because it was away for a moment.
-        for wait in TRIES {
-            tokio::time::sleep(self.second * wait).await;
-            match self.client.copy_report(a.task_id, &report).await {
-                Ok(()) => return Ok(()),
-                Err(e) if lost(&e) => return Err(UploadError::Task(e.to_string())),
-                Err(e) => tracing::warn!(task = a.task_id, error = %e, "copy not reported"),
+        for wait in tries {
+            tokio::time::sleep(self.second * *wait).await;
+            let Err(e) = self.client.copy_report(f.task_id, &report).await else {
+                return Ok(());
+            };
+            let refused = match &e {
+                CoordError::Http(m) if m == "HTTP 400" => true,
+                // Not a restart any more: the task was deleted.
+                CoordError::Http(m) if m == "HTTP 404" => f.age() > RESTART_SECS,
+                e => lost(e),
+            };
+            if refused {
+                return Err(UploadError::Task(e.to_string()));
             }
+            tracing::warn!(task = f.task_id, error = %e, "copy not reported");
         }
-        Err(UploadError::Task("the link could not be reported".into()))
+        Err(UploadError::Worker("the link could not be reported".into()))
     }
 }

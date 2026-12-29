@@ -823,6 +823,51 @@ async fn a_rejected_usenet_login_stops_the_copies() {
 }
 
 #[tokio::test]
+async fn a_copy_counts_in_the_quota_and_stops_when_it_is_spent() {
+    let l = CopyLoop::start(|e, _| {
+        e.ctx.config.schedule.daily_upload_limit = Some(ByteSize(9_000));
+        let policy = e.ctx.config.schedule.clone();
+        e.ctx.scheduler = Arc::new(tokio::sync::Mutex::new(
+            reborn_worker::schedule::Scheduler::new(
+                policy,
+                reborn_worker::schedule::UsageCounters::default(),
+            ),
+        ));
+    })
+    .await;
+    l.until("copied", |l| l.coordinator.copy_reports().len() == 1)
+        .await;
+    l.until("parked", CopyLoop::parked).await;
+    let asked = l.coordinator.copy_claims();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(l.coordinator.copy_claims(), asked, "the quota is spent");
+    l.end().await;
+}
+
+#[tokio::test]
+async fn a_finished_link_is_delivered_while_the_worker_is_paused() {
+    let kept = Arc::new(std::sync::Mutex::new(std::path::PathBuf::new()));
+    let file = Arc::clone(&kept);
+    let l = CopyLoop::start(move |e, _| {
+        e.ctx.scheduler.try_lock().unwrap().counters.manual_pause = true;
+        let path = e.ctx.paths.copy_link_file();
+        // Its lease is not the task's: the coordinator answers that it is over.
+        let link = serde_json::json!({
+            "task_id": 1, "lease_token": "x", "size": 1, "end": "http://127.0.0.1/",
+            "at": jiff::Timestamp::now().as_second(),
+            "uploaded": { "download": "d", "remove_code": "r", "whirlpool": "w" },
+        });
+        config::write_private(&path, link.to_string().as_bytes()).unwrap();
+        *file.lock().unwrap() = path;
+    })
+    .await;
+    l.until("delivered", |_| !kept.lock().unwrap().exists())
+        .await;
+    assert_eq!(l.coordinator.copy_claims(), 0, "it is paused");
+    l.end().await;
+}
+
+#[tokio::test]
 async fn nothing_is_copied_unless_the_user_turns_it_on() {
     let l = CopyLoop::start(|e, _| e.ctx.config.coordinator.copy_to_1fichier = false).await;
     l.until("parked", CopyLoop::parked).await;

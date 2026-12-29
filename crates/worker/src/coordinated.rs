@@ -10,10 +10,10 @@
 //! * joining requires the user's explicit consent and can be undone at any
 //!   time ([`leave`]).
 
-use crate::copy::CopyRunner;
+use crate::copy::{CopyRunner, Ran};
 use crate::nzb_source::{DEFAULT_PIPELINE, NzbFetch};
 use crate::onefichier::OneFichier;
-use crate::runner::{JobResult, RunObserver, WorkerContext, WorkerError};
+use crate::runner::{JobResult, RunObserver, WorkerContext, WorkerError, totals};
 use crate::schedule::Availability;
 use crate::secrets::names;
 use reborn_core::{ByteRate, Secret};
@@ -240,14 +240,14 @@ impl CoordinatorClient {
         lease_token: &str,
         error: &str,
         release: bool,
+        paused: Option<serde_json::Value>,
     ) -> Result<(), CoordError> {
-        self.post::<_, serde_json::Value>(
-            &format!("copy/{task_id}/fail"),
-            &serde_json::json!({ "lease_token": lease_token, "error": error, "release": release }),
-            true,
-        )
-        .await
-        .map(|_| ())
+        let body = serde_json::json!({
+            "lease_token": lease_token, "error": error, "release": release, "paused": paused,
+        });
+        self.post::<_, serde_json::Value>(&format!("copy/{task_id}/fail"), &body, true)
+            .await
+            .map(|_| ())
     }
 
     pub async fn overview(&self) -> Result<proto::NetworkOverview, CoordError> {
@@ -1213,6 +1213,35 @@ fn copy_runner(ctx: &WorkerContext, client: &Arc<CoordinatorClient>) -> Option<C
     })
 }
 
+/// Runs one copy under the pause, schedule and quotas of any other job.
+async fn run_copy(
+    ctx: &WorkerContext,
+    runner: &CopyRunner,
+    stop: &CancellationToken,
+) -> Result<bool, WorkerError> {
+    let control = TransferControl::new();
+    let progress = vec![Arc::clone(&runner.onefichier.progress)];
+    let accounted = Arc::new(std::sync::Mutex::new(totals(&progress)));
+    let started = std::time::Instant::now();
+    let supervisor = ctx.spawn_supervisor(
+        control.clone(),
+        progress.clone(),
+        Arc::clone(&accounted),
+        None,
+    );
+    let ran = runner
+        .run(stop, &control, Some(&ctx.paths.copy_link_file()))
+        .await;
+    supervisor.abort();
+    if matches!(ran, Ok(Ran::Nothing)) {
+        return Ok(false);
+    }
+    let copied = matches!(ran, Ok(Ran::Copied));
+    ctx.settle_accounting(&progress, &accounted, started, copied)
+        .await;
+    ran.map(|_| true)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_inner(
     ctx: Arc<WorkerContext>,
@@ -1288,6 +1317,9 @@ async fn run_inner(
         }
         if !can_upload {
             if let Some(runner) = &copy_runner
+                && runner
+                    .deliver_kept(&stop, &ctx.paths.copy_link_file())
+                    .await
                 && !runner.onefichier.paused()
                 && ctx.availability().await.is_available()
                 && !updates.is_ready()
@@ -1298,7 +1330,7 @@ async fn run_inner(
                     } => turn,
                     _ = stop.cancelled() => continue,
                 };
-                match runner.run_once(&stop).await {
+                match run_copy(&ctx, runner, &stop).await {
                     Ok(true) => continue,
                     Ok(false) => {}
                     Err(e) if e.is_account_problem() => return Err(e),

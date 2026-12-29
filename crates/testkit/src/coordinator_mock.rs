@@ -56,6 +56,7 @@ struct Inner {
     copy_tasks: Vec<CopyTask>,
     copy_reports: Vec<(i64, serde_json::Value)>,
     copy_fails: Vec<(i64, String, bool)>,
+    copy_pauses: Vec<serde_json::Value>,
     copy_renewals: u32,
     copy_claims: u32,
     /// Requests about a copy task still to answer with 404.
@@ -763,6 +764,11 @@ impl CoordinatorMock {
         self.state.lock().unwrap().copy_fails.clone()
     }
 
+    /// What was said of each copy given back because of a pause.
+    pub fn copy_pauses(&self) -> Vec<serde_json::Value> {
+        self.state.lock().unwrap().copy_pauses.clone()
+    }
+
     pub fn copy_renewals(&self) -> u32 {
         self.state.lock().unwrap().copy_renewals
     }
@@ -915,6 +921,9 @@ async fn copy_fail(
     }
     let error = body["error"].as_str().unwrap_or("").to_string();
     s.copy_fails.push((task_id, error, release));
+    if !body["paused"].is_null() {
+        s.copy_pauses.push(body["paused"].clone());
+    }
     StatusCode::NO_CONTENT.into_response()
 }
 

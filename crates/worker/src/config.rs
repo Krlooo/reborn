@@ -380,6 +380,11 @@ impl Paths {
         self.data_dir.join("usage.json")
     }
 
+    /// A file uploaded to 1Fichier whose link was not delivered yet.
+    pub fn copy_link_file(&self) -> PathBuf {
+        self.data_dir.join("copy-link.json")
+    }
+
     pub fn default_output_dir(&self) -> PathBuf {
         self.data_dir.join("nzb")
     }

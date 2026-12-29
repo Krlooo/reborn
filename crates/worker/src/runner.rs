@@ -1400,7 +1400,7 @@ fn is_bin(name: &str) -> bool {
         .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("bin"))
 }
 
-fn totals(p: &[Arc<Progress>]) -> (u64, u64) {
+pub(crate) fn totals(p: &[Arc<Progress>]) -> (u64, u64) {
     p.iter().fold((0, 0), |(d, u), x| {
         (
             d + x.bytes_downloaded.load(Ordering::Relaxed),
